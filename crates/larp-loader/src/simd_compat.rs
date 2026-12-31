@@ -794,7 +794,87 @@ fn emulate_f16c(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
     }
 }
 
+
+fn emulate_gather(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    let dst = ins.op0_register();
+    let width = if dst.is_ymm() { 32 } else if dst.is_xmm() { 16 } else { return false };
+    let mnemonic = ins.mnemonic();
+    let (element_bytes, index_bytes) = match mnemonic {
+        Mnemonic::Vpgatherdd | Mnemonic::Vgatherdps => (4, 4),
+        Mnemonic::Vpgatherdq | Mnemonic::Vgatherdpd => (8, 4),
+        Mnemonic::Vpgatherqd | Mnemonic::Vgatherqps => (4, 8),
+        Mnemonic::Vpgatherqq | Mnemonic::Vgatherqpd => (8, 8),
+        _ => return false,
+    };
+    let mask_reg = ins.op_register(2);
+    if !(mask_reg.is_xmm() || mask_reg.is_ymm())
+        || mask_reg.number() == dst.number()
+        || ins.op_kind(1) != OpKind::Memory
+        || ins.memory_segment() == Register::FS
+        || ins.memory_segment() == Register::GS
+    {
+        return false;
+    }
+    let index_reg = ins.memory_index();
+    if !(index_reg.is_xmm() || index_reg.is_ymm()) {
+        return false;
+    }
+    let elements = width / element_bytes;
+    let index_width = elements * index_bytes;
+    if index_width > 32 || (index_width == 32 && !index_reg.is_ymm()) {
+        return false;
+    }
+    let Some(mut destination) = read_vec_reg(ctx, dst.number() as usize, width) else { return false };
+    let Some(mut mask) = read_vector_operand(ctx, ins, 2, width) else { return false };
+    let Some(indices) = read_vec_reg(ctx, index_reg.number() as usize, index_width) else { return false };
+
+    let base_reg = ins.memory_base();
+    let base = if base_reg == Register::None {
+        0
+    } else if base_reg.is_gpr64() || base_reg.is_gpr32() {
+        let Some(value) = gpr(ctx, base_reg.number()) else { return false };
+        if base_reg.is_gpr32() { value & 0xffff_ffff } else { value }
+    } else {
+        return false;
+    };
+    let displacement = ins.memory_displacement64();
+    let scale = u64::from(ins.memory_index_scale());
+
+    // Read all active lanes before committing either destination or mask.
+    // If a lane is inaccessible, leave the original instruction unhandled;
+    // this avoids committing a fabricated partially gathered result.
+    for i in 0..elements {
+        let mask_at = i * element_bytes;
+        let mask_value = lane(&mask, mask_at, element_bytes);
+        if mask_value >> (element_bytes * 8 - 1) == 0 {
+            continue;
+        }
+        let index = signed_lane(lane(&indices, i * index_bytes, index_bytes), index_bytes);
+        let address = base
+            .wrapping_add((index as u64).wrapping_mul(scale))
+            .wrapping_add(displacement);
+        let mut bytes = [0u8; 8];
+        if !read_memory(ctx, address, &mut bytes[..element_bytes]) {
+            return false;
+        }
+        destination[mask_at..mask_at + element_bytes]
+            .copy_from_slice(&bytes[..element_bytes]);
+        put_lane(&mut mask, mask_at, element_bytes, 0);
+    }
+
+    if !write_vec_reg(ctx, dst.number() as usize, &destination, width) {
+        return false;
+    }
+    write_vec_reg(ctx, mask_reg.number() as usize, &mask, width)
+}
+
 fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    if matches!(ins.mnemonic(),
+        Mnemonic::Vpgatherdd | Mnemonic::Vpgatherdq | Mnemonic::Vpgatherqd | Mnemonic::Vpgatherqq
+        | Mnemonic::Vgatherdps | Mnemonic::Vgatherdpd | Mnemonic::Vgatherqps | Mnemonic::Vgatherqpd
+    ) {
+        return emulate_gather(ctx, ins);
+    }
     if ins.mnemonic() == Mnemonic::Vpmovmskb {
         let src_reg = ins.op_register(1);
         let width = if src_reg.is_ymm() { 32 } else if src_reg.is_xmm() { 16 } else { return false };
