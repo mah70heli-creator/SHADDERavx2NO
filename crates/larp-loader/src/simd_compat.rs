@@ -1110,4 +1110,58 @@ mod tests {
         let zeroed = permute2x128(&a, &b, 0x88);
         assert!(zeroed.iter().all(|&x| x == 0));
     }
+
+    #[test]
+    fn variable_shift_and_byte_shift_edge_cases() {
+        let mut values = [0u8; 32];
+        let mut counts = [0u8; 32];
+        put_lane(&mut values, 0, 4, 0x8000_0000);
+        put_lane(&mut values, 4, 4, 0x0000_0001);
+        put_lane(&mut counts, 0, 4, 32);
+        put_lane(&mut counts, 4, 4, 1);
+        let shifted = shift_variable(&values, &counts, 16, 4, ShiftKind::RightArithmetic);
+        assert_eq!(lane(&shifted, 0, 4), u64::from(u32::MAX));
+        assert_eq!(lane(&shifted, 4, 4), 0);
+
+        let bytes = [0u8; 32];
+        assert!(shift_bytes(&bytes, 32, 16, true).iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn broadcast_and_blend_select_expected_lanes() {
+        let mut source = [0u8; 32];
+        let mut right = [0u8; 32];
+        let mut mask = [0u8; 32];
+        source[0] = 0x44;
+        for i in 0..32 {
+            right[i] = 0x99;
+            mask[i] = if i % 2 == 0 { 0x80 } else { 0 };
+        }
+        let broad = broadcast_elements(&source, 32, 1);
+        assert!(broad.iter().all(|&x| x == 0x44));
+        let blended = blend_bytes(&source, &right, &mask, 32);
+        for i in 0..32 {
+            assert_eq!(blended[i], if i % 2 == 0 { 0x99 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn avx2_lane_widening_and_even_dword_multiply() {
+        let mut src = [0u8; 32];
+        src[0] = 0xff;
+        src[1] = 0x7f;
+        let signed = extend_lanes(&src, 16, 1, 2, true);
+        assert_eq!(lane(&signed, 0, 2), 0xffff);
+        assert_eq!(lane(&signed, 2, 2), 0x007f);
+
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        put_lane(&mut a, 0, 4, 3);
+        put_lane(&mut b, 0, 4, 7);
+        put_lane(&mut a, 8, 4, 5);
+        put_lane(&mut b, 8, 4, 11);
+        let result = multiply_even_dwords(&a, &b, 16, false);
+        assert_eq!(lane(&result, 0, 8), 21);
+        assert_eq!(lane(&result, 8, 8), 55);
+    }
 }
