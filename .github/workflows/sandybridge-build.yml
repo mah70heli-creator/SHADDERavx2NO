@@ -1,0 +1,56 @@
+name: Sandy Bridge compatibility baseline build
+
+on:
+  workflow_dispatch:
+    inputs:
+      cpu_baseline:
+        description: Rust target CPU baseline
+        type: choice
+        required: true
+        default: sandybridge
+        options:
+          - sandybridge
+          - ivybridge
+  push:
+    branches: [sandybridge-compat-build]
+    paths:
+      - ".github/workflows/sandybridge-build.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "apps/**"
+      - "crates/**"
+      - "rust-toolchain.toml"
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Set conservative CPU target
+        shell: pwsh
+        run: |
+          $cpu = "${{ github.event.inputs.cpu_baseline || 'sandybridge' }}"
+          "RUSTFLAGS=-C target-cpu=$cpu" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CARGO_ENCODED_RUSTFLAGS=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SHADDER_CPU_BASELINE=$cpu" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Run loader tests
+        run: cargo test --locked -p larp-loader --target x86_64-pc-windows-msvc
+      - name: Build SHADDER engine
+        run: cargo build --release --locked -p larp --bin shadder-v10-engine --target x86_64-pc-windows-msvc
+      - name: Verify PE architecture
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\shadder-v10-engine.exe"
+          if (!(Test-Path $exe)) { throw "Engine output missing: $exe" }
+          Get-Item $exe | Format-List Name,Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadder-sandybridge-engine
+          path: target/x86_64-pc-windows-msvc/release/shadder-v10-engine.exe
+          if-no-files-found: error
+          retention-days: 14
