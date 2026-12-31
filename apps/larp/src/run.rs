@@ -320,8 +320,14 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The title has finished module binding and all runtime hooks are installed.
+    // When LARP_STACKS is set, dump every process thread at the requested times
+    // so a startup that never reaches its first present has actionable evidence.
+    larp_loader::dump_stacks_on_schedule();
+    tracing::info!("startup: runtime setup complete; starting the title main thread");
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    tracing::info!("startup: title main thread created; waiting for title startup and first present");
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
