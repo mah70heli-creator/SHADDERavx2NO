@@ -480,6 +480,113 @@ fn write_gpr32(ctx: &mut CONTEXT, number: usize, value: u32) -> bool {
     true
 }
 
+
+#[derive(Clone, Copy)]
+enum ShiftKind { Left, RightLogical, RightArithmetic }
+
+fn shift_elements(src: &[u8; 32], width: usize, element_bytes: usize, amount: u64, kind: ShiftKind) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bits = element_bytes * 8;
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    for at in (0..width).step_by(element_bytes) {
+        let value = lane(src, at, element_bytes);
+        let shifted = if amount >= bits as u64 {
+            match kind {
+                ShiftKind::Left | ShiftKind::RightLogical => 0,
+                ShiftKind::RightArithmetic if signed_lane(value, element_bytes) < 0 => mask,
+                ShiftKind::RightArithmetic => 0,
+            }
+        } else {
+            match kind {
+                ShiftKind::Left => value.wrapping_shl(amount as u32) & mask,
+                ShiftKind::RightLogical => value >> amount,
+                ShiftKind::RightArithmetic => (signed_lane(value, element_bytes) >> amount) as u64 & mask,
+            }
+        };
+        put_lane(&mut out, at, element_bytes, shifted);
+    }
+    out
+}
+
+fn shift_variable(src: &[u8; 32], counts: &[u8; 32], width: usize, element_bytes: usize, kind: ShiftKind) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bits = element_bytes * 8;
+    for at in (0..width).step_by(element_bytes) {
+        let amount = lane(counts, at, element_bytes);
+        let value = lane(src, at, element_bytes);
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let shifted = if amount >= bits as u64 {
+            match kind {
+                ShiftKind::Left | ShiftKind::RightLogical => 0,
+                ShiftKind::RightArithmetic if signed_lane(value, element_bytes) < 0 => mask,
+                ShiftKind::RightArithmetic => 0,
+            }
+        } else {
+            match kind {
+                ShiftKind::Left => value.wrapping_shl(amount as u32) & mask,
+                ShiftKind::RightLogical => value >> amount,
+                ShiftKind::RightArithmetic => (signed_lane(value, element_bytes) >> amount) as u64 & mask,
+            }
+        };
+        put_lane(&mut out, at, element_bytes, shifted);
+    }
+    out
+}
+
+fn shift_bytes(src: &[u8; 32], width: usize, amount: u8, left: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if amount >= 16 { return out; }
+    for base in (0..width).step_by(16) {
+        if left {
+            out[base + amount as usize..base + 16]
+                .copy_from_slice(&src[base..base + 16 - amount as usize]);
+        } else {
+            out[base..base + 16 - amount as usize]
+                .copy_from_slice(&src[base + amount as usize..base + 16]);
+        }
+    }
+    out
+}
+
+fn broadcast_elements(src: &[u8; 32], width: usize, element_bytes: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(element_bytes) {
+        out[at..at + element_bytes].copy_from_slice(&src[..element_bytes]);
+    }
+    out
+}
+
+fn shuffle_words(src: &[u8; 32], width: usize, imm: u8, high: bool) -> [u8; 32] {
+    let mut out = *src;
+    for base in (0..width).step_by(16) {
+        let word_base = if high { 4 } else { 0 };
+        for i in 0..4 {
+            let from = word_base + usize::from((imm >> (i * 2)) & 3);
+            let dst = base + (word_base + i) * 2;
+            let src_at = base + from * 2;
+            out[dst..dst + 2].copy_from_slice(&src[src_at..src_at + 2]);
+        }
+    }
+    out
+}
+
+fn blend_dwords(a: &[u8; 32], b: &[u8; 32], width: usize, imm: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..width / 4 {
+        let src = if (imm >> i) & 1 != 0 { b } else { a };
+        out[i * 4..i * 4 + 4].copy_from_slice(&src[i * 4..i * 4 + 4]);
+    }
+    out
+}
+
+fn blend_bytes(a: &[u8; 32], b: &[u8; 32], mask: &[u8; 32], width: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..width {
+        out[i] = if mask[i] & 0x80 != 0 { b[i] } else { a[i] };
+    }
+    out
+}
+
 fn half_to_f32(bits: u16) -> u32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = (bits >> 10) & 0x1f;
@@ -625,17 +732,48 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
     let width = if dst.is_ymm() { 32 } else { 16 };
     let Some(kind) = binary_kind(ins.mnemonic()) else {
         return match ins.mnemonic() {
-            Mnemonic::Vpslld | Mnemonic::Vpsrld | Mnemonic::Vpsrad => {
+            Mnemonic::Vpsllw | Mnemonic::Vpsrlw | Mnemonic::Vpsraw
+            | Mnemonic::Vpslld | Mnemonic::Vpsrld | Mnemonic::Vpsrad
+            | Mnemonic::Vpsllq | Mnemonic::Vpsrlq => {
+                let elem = match ins.mnemonic() {
+                    Mnemonic::Vpsllw | Mnemonic::Vpsrlw | Mnemonic::Vpsraw => 2,
+                    Mnemonic::Vpsllq | Mnemonic::Vpsrlq => 8,
+                    _ => 4,
+                };
+                let kind = match ins.mnemonic() {
+                    Mnemonic::Vpslld | Mnemonic::Vpsllw | Mnemonic::Vpsllq => ShiftKind::Left,
+                    Mnemonic::Vpsrad | Mnemonic::Vpsraw => ShiftKind::RightArithmetic,
+                    _ => ShiftKind::RightLogical,
+                };
                 let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
                 let amount = if matches!(ins.op2_kind(), OpKind::Immediate8 | OpKind::Immediate8_2nd) {
-                    u32::from(ins.immediate8())
+                    u64::from(ins.immediate8())
                 } else {
                     let Some(b) = read_vector_operand(ctx, ins, 2, 16) else { return false };
-                    lane(&b, 0, 4) as u32
+                    lane(&b, 0, 8)
                 };
-                let out = shift_dwords(&a, width, amount,
-                    ins.mnemonic() == Mnemonic::Vpsrad,
-                    ins.mnemonic() == Mnemonic::Vpslld);
+                let out = shift_elements(&a, width, elem, amount, kind);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpsllvd | Mnemonic::Vpsrlvd | Mnemonic::Vpsravd
+            | Mnemonic::Vpsllvq | Mnemonic::Vpsrlvq => {
+                let elem = match ins.mnemonic() {
+                    Mnemonic::Vpsllvq | Mnemonic::Vpsrlvq => 8,
+                    _ => 4,
+                };
+                let kind = match ins.mnemonic() {
+                    Mnemonic::Vpsllvd | Mnemonic::Vpsllvq => ShiftKind::Left,
+                    Mnemonic::Vpsravd => ShiftKind::RightArithmetic,
+                    _ => ShiftKind::RightLogical,
+                };
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = shift_variable(&a, &b, width, elem, kind);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpslldq | Mnemonic::Vpsrldq => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let out = shift_bytes(&a, width, ins.immediate8(), ins.mnemonic() == Mnemonic::Vpslldq);
                 write_vec_reg(ctx, dst.number() as usize, &out, width)
             }
             Mnemonic::Vpshufb => {
@@ -663,25 +801,42 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
             Mnemonic::Vpermd if width == 32 => {
                 let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
                 let Some(b) = read_vector_operand(ctx, ins, 2, 32) else { return false };
-                let out = permute_dwords(&a, &b);
+                // VPERMD uses operand 1 as indices and operand 2 as data.
+                let out = permute_dwords(&b, &a);
                 write_vec_reg(ctx, dst.number() as usize, &out, 32)
             }
-            Mnemonic::Vpbroadcastd => {
-                let src = match ins.op_kind(1) {
-                    OpKind::Memory => {
-                        let Some(address) = memory_address(ctx, ins) else { return false };
-                        let mut b = [0u8; 4];
-                        if !read_memory(ctx, address, &mut b) { return false; }
-                        let mut v = [0u8; 32];
-                        v[..4].copy_from_slice(&b);
-                        v
-                    }
-                    _ => {
-                        let Some(v) = read_vector_operand(ctx, ins, 1, 16) else { return false };
-                        v
-                    }
+            Mnemonic::Vpbroadcastb | Mnemonic::Vpbroadcastw | Mnemonic::Vpbroadcastd | Mnemonic::Vpbroadcastq => {
+                let elem = match ins.mnemonic() {
+                    Mnemonic::Vpbroadcastb => 1, Mnemonic::Vpbroadcastw => 2,
+                    Mnemonic::Vpbroadcastd => 4, _ => 8,
                 };
-                let out = broadcast_dword(&src, width);
+                let mut src = [0u8; 32];
+                if ins.op_kind(1) == OpKind::Memory {
+                    let Some(address) = memory_address(ctx, ins) else { return false };
+                    if !read_memory(ctx, address, &mut src[..elem]) { return false; }
+                } else {
+                    let Some(v) = read_vector_operand(ctx, ins, 1, 16) else { return false };
+                    src = v;
+                }
+                let out = broadcast_elements(&src, width, elem);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpshufhw | Mnemonic::Vpshuflw => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let out = shuffle_words(&a, width, ins.immediate8(), ins.mnemonic() == Mnemonic::Vpshufhw);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpblendd => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = blend_dwords(&a, &b, width, ins.immediate8());
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpblendvb => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let Some(mask) = read_vector_operand(ctx, ins, 3, width) else { return false };
+                let out = blend_bytes(&a, &b, &mask, width);
                 write_vec_reg(ctx, dst.number() as usize, &out, width)
             }
             Mnemonic::Vpabsb | Mnemonic::Vpabsw | Mnemonic::Vpabsd => {
