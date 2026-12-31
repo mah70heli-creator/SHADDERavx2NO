@@ -27,9 +27,8 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      # Compile the launcher for the x86-64 baseline. This does NOT translate
-      # Zen 2 title instructions; it only prevents this build from requiring
-      # AVX2/F16C in the launcher itself.
+      # Build the runtime without requiring AVX2/F16C in the runtime itself.
+      # The title's unsupported instructions are handled by the software fallback.
       - name: Build release engine (x86-64 baseline)
         shell: pwsh
         run: |
@@ -57,10 +56,10 @@ jobs:
           Copy-Item target/release/shadder-v10-engine.exe dist/
           Copy-Item shadder-launcher/Shadder.exe dist/
 
-      - name: Upload engine artifact
+      - name: Upload launcher and engine bundle
         uses: actions/upload-artifact@v4
         with:
-          name: shadder-v10-sandy-bridge-baseline
+          name: shadder-v10-sandy-bridge-launcher-bundle
           path: dist/*
           if-no-files-found: error
           retention-days: 14
