@@ -940,6 +940,23 @@ fn emulate_gather(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
 }
 
 fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    if ins.mnemonic() == Mnemonic::Vextracti128 {
+        let Some(src) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+        let lane_index = usize::from(ins.immediate8() & 1);
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&src[lane_index * 16..lane_index * 16 + 16]);
+        return match ins.op_kind(0) {
+            OpKind::Register => {
+                let dst = ins.op_register(0);
+                dst.is_xmm() && write_vec_reg(ctx, dst.number() as usize, &out, 16)
+            }
+            OpKind::Memory => {
+                let Some(address) = memory_address(ctx, ins) else { return false };
+                write_memory(ctx, address, &out[..16])
+            }
+            _ => false,
+        };
+    }
     if matches!(ins.mnemonic(), Mnemonic::Vpmaskmovd | Mnemonic::Vpmaskmovq) {
         return emulate_maskmov(ctx, ins);
     }
@@ -1072,6 +1089,24 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
                 let Some(b) = read_vector_operand(ctx, ins, 2, 32) else { return false };
                 let out = permute2x128(&a, &b, ins.immediate8());
                 write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vinserti128 if width == 32 => {
+                let Some(mut a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, 16) else { return false };
+                let lane_index = usize::from(ins.immediate8() & 1);
+                a[lane_index * 16..lane_index * 16 + 16].copy_from_slice(&b[..16]);
+                write_vec_reg(ctx, dst.number() as usize, &a, 32)
+            }
+            Mnemonic::Vpblendw => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let mut out = [0u8; 32];
+                let control = ins.immediate8();
+                for i in 0..width / 2 {
+                    let src = if (control >> (i % 8)) & 1 != 0 { &b } else { &a };
+                    out[i * 2..i * 2 + 2].copy_from_slice(&src[i * 2..i * 2 + 2]);
+                }
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
             }
             Mnemonic::Vpermpd if width == 32 => {
                 let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
