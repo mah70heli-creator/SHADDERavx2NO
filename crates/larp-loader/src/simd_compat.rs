@@ -1,0 +1,607 @@
+//! Software fallback for AVX2 integer operations and F16C conversions.
+//!
+//! This is an exception-time interpreter: the title's original instruction
+//! remains in place; an illegal-instruction exception decodes and executes
+//! the supported operation against the faulting thread's saved register
+//! context. AVX upper halves live in Windows XState feature 2, not in the
+//! fixed CONTEXT::VectorRegister array.
+
+use std::ffi::c_void;
+
+use iced_x86::{Decoder, DecoderError, DecoderOptions, Mnemonic, OpKind, Register};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, M128A, ReadProcessMemory, WriteProcessMemory,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+const PAGE_SIZE: u64 = 4096;
+const CONTEXT_XSTATE: u32 = 0x40;
+const XSTATE_AVX: u32 = 2;
+const XSTATE_MASK_AVX: u64 = 1 << XSTATE_AVX;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetXStateFeaturesMask(context: *mut CONTEXT, mask: *mut u64) -> i32;
+    fn LocateXStateFeature(context: *mut CONTEXT, feature_id: u32, length: *mut u32) -> *mut c_void;
+    fn SetXStateFeaturesMask(context: *mut CONTEXT, mask: u64) -> i32;
+}
+
+#[derive(Clone, Copy)]
+struct XStateArea {
+    upper: *mut M128A,
+    mask: u64,
+}
+
+fn xstate_area(ctx: &mut CONTEXT) -> Option<XStateArea> {
+    if ctx.ContextFlags & CONTEXT_XSTATE == 0 {
+        return None;
+    }
+    let mut mask = 0u64;
+    // SAFETY: the exception dispatcher supplied the live context for this thread.
+    if unsafe { GetXStateFeaturesMask(ctx, &mut mask) } == 0 {
+        return None;
+    }
+    let mut length = 0u32;
+    // SAFETY: XState feature 2 is the architectural AVX upper-YMM area.
+    let upper = unsafe { LocateXStateFeature(ctx, XSTATE_AVX, &mut length) };
+    if upper.is_null() || length < (16 * size_of::<M128A>()) as u32 {
+        return None;
+    }
+    Some(XStateArea { upper: upper.cast(), mask })
+}
+
+fn read_vec_reg(ctx: &mut CONTEXT, index: usize, width: usize) -> Option<[u8; 32]> {
+    if index >= 16 || !matches!(width, 16 | 32) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let xmm = *ctx.Anonymous.FltSave.XmmRegisters.get(index)?;
+    out[0..8].copy_from_slice(&xmm.Low.to_le_bytes());
+    out[8..16].copy_from_slice(&xmm.High.to_le_bytes());
+    if width == 32 {
+        let area = xstate_area(ctx)?;
+        if area.mask & XSTATE_MASK_AVX != 0 {
+            // SAFETY: LocateXStateFeature returned a 16-element M128A array.
+            let high = unsafe { *area.upper.add(index) };
+            out[16..24].copy_from_slice(&high.Low.to_le_bytes());
+            out[24..32].copy_from_slice(&high.High.to_le_bytes());
+        }
+    }
+    Some(out)
+}
+
+fn write_vec_reg(ctx: &mut CONTEXT, index: usize, value: &[u8; 32], width: usize) -> bool {
+    if index >= 16 || !matches!(width, 16 | 32) {
+        return false;
+    }
+    let Some(area) = xstate_area(ctx) else { return false };
+    let xmm = &mut ctx.Anonymous.FltSave.XmmRegisters[index];
+    xmm.Low = u64::from_le_bytes(value[0..8].try_into().unwrap());
+    xmm.High = u64::from_le_bytes(value[8..16].try_into().unwrap());
+    let high = if width == 32 { &value[16..32] } else { &[0u8; 16][..] };
+    // SAFETY: LocateXStateFeature returned a 16-element M128A array.
+    unsafe {
+        (*area.upper.add(index)).Low = u64::from_le_bytes(high[0..8].try_into().unwrap());
+        (*area.upper.add(index)).High = u64::from_le_bytes(high[8..16].try_into().unwrap());
+    }
+    if area.mask & XSTATE_MASK_AVX == 0 {
+        // Mark AVX state active so Windows restores the upper halves on resume.
+        // SAFETY: this is the same extended exception CONTEXT we just updated.
+        if unsafe { SetXStateFeaturesMask(ctx, area.mask | XSTATE_MASK_AVX) } == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn gpr(ctx: &CONTEXT, number: u32) -> Option<u64> {
+    Some(match number {
+        0 => ctx.Rax, 1 => ctx.Rcx, 2 => ctx.Rdx, 3 => ctx.Rbx,
+        4 => ctx.Rsp, 5 => ctx.Rbp, 6 => ctx.Rsi, 7 => ctx.Rdi,
+        8 => ctx.R8, 9 => ctx.R9, 10 => ctx.R10, 11 => ctx.R11,
+        12 => ctx.R12, 13 => ctx.R13, 14 => ctx.R14, 15 => ctx.R15,
+        _ => return None,
+    })
+}
+
+fn memory_address(ctx: &CONTEXT, ins: &iced_x86::Instruction) -> Option<u64> {
+    if matches!(ins.memory_segment(), Register::FS | Register::GS) {
+        // Segment-base addressing needs the thread's TEB base and is deliberately
+        // left to the real OS fault path rather than guessed here.
+        return None;
+    }
+    if ins.is_ip_rel_memory_operand() {
+        return Some(ins.ip_rel_memory_address());
+    }
+    let base = ins.memory_base();
+    let index = ins.memory_index();
+    let mut address = ins.memory_displacement64();
+    if base != Register::None {
+        if !(base.is_gpr64() || base.is_gpr32()) {
+            return None;
+        }
+        let mut value = gpr(ctx, base.number())?;
+        if base.is_gpr32() {
+            value &= 0xffff_ffff;
+        }
+        address = address.wrapping_add(value);
+    }
+    if index != Register::None {
+        if !(index.is_gpr64() || index.is_gpr32()) {
+            return None;
+        }
+        let mut value = gpr(ctx, index.number())?;
+        if index.is_gpr32() {
+            value &= 0xffff_ffff;
+        }
+        address = address.wrapping_add(value.wrapping_mul(u64::from(ins.memory_index_scale())));
+    }
+    Some(address)
+}
+
+fn read_memory(ctx: &CONTEXT, address: u64, out: &mut [u8]) -> bool {
+    let mut copied = 0usize;
+    // SAFETY: Windows probes the source range; out is a writable slice.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut copied,
+        ) != 0 && copied == out.len()
+    }
+}
+
+fn write_memory(ctx: &CONTEXT, address: u64, bytes: &[u8]) -> bool {
+    let mut copied = 0usize;
+    // SAFETY: Windows probes the destination range; bytes is a readable slice.
+    unsafe {
+        WriteProcessMemory(
+            GetCurrentProcess(),
+            address as *mut c_void,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        ) != 0 && copied == bytes.len()
+    }
+}
+
+fn read_vector_operand(
+    ctx: &mut CONTEXT,
+    ins: &iced_x86::Instruction,
+    operand: u32,
+    width: usize,
+) -> Option<[u8; 32]> {
+    match ins.op_kind(operand) {
+        OpKind::Register => {
+            let reg = ins.op_register(operand);
+            if !(reg.is_xmm() || reg.is_ymm()) {
+                return None;
+            }
+            read_vec_reg(ctx, reg.number() as usize, if reg.is_ymm() { 32 } else { 16 })
+        }
+        OpKind::Memory => {
+            let address = memory_address(ctx, ins)?;
+            let mut out = [0u8; 32];
+            if !read_memory(ctx, address, &mut out[..width]) {
+                return None;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn write_vector_operand(
+    ctx: &mut CONTEXT,
+    ins: &iced_x86::Instruction,
+    operand: u32,
+    value: &[u8; 32],
+    width: usize,
+) -> bool {
+    match ins.op_kind(operand) {
+        OpKind::Register => {
+            let reg = ins.op_register(operand);
+            (reg.is_xmm() || reg.is_ymm())
+                && write_vec_reg(ctx, reg.number() as usize, value, width)
+        }
+        OpKind::Memory => {
+            let Some(address) = memory_address(ctx, ins) else { return false };
+            write_memory(ctx, address, &value[..width])
+        }
+        _ => false,
+    }
+}
+
+fn lane(v: &[u8; 32], at: usize, bytes: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b[..bytes].copy_from_slice(&v[at..at + bytes]);
+    u64::from_le_bytes(b)
+}
+
+fn put_lane(v: &mut [u8; 32], at: usize, bytes: usize, value: u64) {
+    v[at..at + bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
+}
+
+fn signed_lane(value: u64, bytes: usize) -> i64 {
+    let shift = 64 - bytes * 8;
+    ((value << shift) as i64) >> shift
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    Add(usize), Sub(usize), And, Or, Xor, AndNot,
+    Equal(usize), GreaterSigned(usize), MultiplyLow(usize),
+}
+
+fn binary_kind(m: Mnemonic) -> Option<BinaryOp> {
+    use BinaryOp::*;
+    Some(match m {
+        Mnemonic::Vpaddb => Add(1), Mnemonic::Vpaddw => Add(2),
+        Mnemonic::Vpaddd => Add(4), Mnemonic::Vpaddq => Add(8),
+        Mnemonic::Vpsubb => Sub(1), Mnemonic::Vpsubw => Sub(2),
+        Mnemonic::Vpsubd => Sub(4), Mnemonic::Vpsubq => Sub(8),
+        Mnemonic::Vpand => And, Mnemonic::Vpor => Or,
+        Mnemonic::Vpxor => Xor, Mnemonic::Vpandn => AndNot,
+        Mnemonic::Vpcmpeqb => Equal(1), Mnemonic::Vpcmpeqw => Equal(2),
+        Mnemonic::Vpcmpeqd => Equal(4), Mnemonic::Vpcmpeqq => Equal(8),
+        Mnemonic::Vpcmpgtb => GreaterSigned(1), Mnemonic::Vpcmpgtw => GreaterSigned(2),
+        Mnemonic::Vpcmpgtd => GreaterSigned(4), Mnemonic::Vpcmpgtq => GreaterSigned(8),
+        Mnemonic::Vpmullw => MultiplyLow(2), Mnemonic::Vpmulld => MultiplyLow(4),
+        _ => return None,
+    })
+}
+
+fn do_binary(a: &[u8; 32], b: &[u8; 32], width: usize, op: BinaryOp) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let lane_bytes = match op {
+        BinaryOp::Add(n) | BinaryOp::Sub(n) | BinaryOp::Equal(n)
+        | BinaryOp::GreaterSigned(n) | BinaryOp::MultiplyLow(n) => n,
+        BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::AndNot => 8,
+    };
+    for at in (0..width).step_by(lane_bytes) {
+        let x = lane(a, at, lane_bytes);
+        let y = lane(b, at, lane_bytes);
+        let bits = lane_bytes * 8;
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let value = match op {
+            BinaryOp::Add(_) => x.wrapping_add(y) & mask,
+            BinaryOp::Sub(_) => x.wrapping_sub(y) & mask,
+            BinaryOp::And => x & y,
+            BinaryOp::Or => x | y,
+            BinaryOp::Xor => x ^ y,
+            BinaryOp::AndNot => (!x) & y,
+            BinaryOp::Equal(_) => if x == y { mask } else { 0 },
+            BinaryOp::GreaterSigned(_) => if signed_lane(x, lane_bytes) > signed_lane(y, lane_bytes) { mask } else { 0 },
+            BinaryOp::MultiplyLow(2) => (signed_lane(x, 2).wrapping_mul(signed_lane(y, 2)) as u64) & 0xffff,
+            BinaryOp::MultiplyLow(4) => (signed_lane(x, 4).wrapping_mul(signed_lane(y, 4)) as u64) & 0xffff_ffff,
+            BinaryOp::MultiplyLow(_) => 0,
+        };
+        put_lane(&mut out, at, lane_bytes, value);
+    }
+    out
+}
+
+fn shift_dwords(src: &[u8; 32], width: usize, amount: u32, arithmetic: bool, left: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(4) {
+        let x = lane(src, at, 4) as u32;
+        let value = if amount >= 32 { 
+            if arithmetic && !left && (x as i32) < 0 { u32::MAX } else { 0 }
+        } else if left {
+            x.wrapping_shl(amount)
+        } else if arithmetic {
+            ((x as i32) >> amount) as u32
+        } else {
+            x >> amount
+        };
+        put_lane(&mut out, at, 4, u64::from(value));
+    }
+    out
+}
+
+fn shuffle_bytes(a: &[u8; 32], control: &[u8; 32], width: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in 0..width {
+        let lane_base = (at / 16) * 16;
+        let c = control[at];
+        out[at] = if c & 0x80 != 0 { 0 } else { a[lane_base + usize::from(c & 0x0f)] };
+    }
+    out
+}
+
+fn shuffle_dwords(a: &[u8; 32], width: usize, imm: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(16) {
+        for dst in 0..4 {
+            let src = usize::from((imm >> (dst * 2)) & 3);
+            out[at + dst * 4..at + dst * 4 + 4]
+                .copy_from_slice(&a[at + src * 4..at + src * 4 + 4]);
+        }
+    }
+    out
+}
+
+fn permute2x128(a: &[u8; 32], b: &[u8; 32], imm: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for dst in 0..2 {
+        let selector = if dst == 0 { imm & 3 } else { (imm >> 4) & 3 };
+        let zero = if dst == 0 { imm & 8 != 0 } else { imm & 0x80 != 0 };
+        if zero { continue; }
+        let src = match selector {
+            0 => &a[0..16], 1 => &a[16..32], 2 => &b[0..16], _ => &b[16..32],
+        };
+        out[dst * 16..dst * 16 + 16].copy_from_slice(src);
+    }
+    out
+}
+
+fn permute_qwords(a: &[u8; 32], imm: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for dst in 0..4 {
+        let src = usize::from((imm >> (dst * 2)) & 3);
+        out[dst * 8..dst * 8 + 8].copy_from_slice(&a[src * 8..src * 8 + 8]);
+    }
+    out
+}
+
+fn permute_dwords(a: &[u8; 32], indices: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for dst in 0..8 {
+        let src = (lane(indices, dst * 4, 4) as usize) & 7;
+        out[dst * 4..dst * 4 + 4].copy_from_slice(&a[src * 4..src * 4 + 4]);
+    }
+    out
+}
+
+fn broadcast_dword(src: &[u8; 32], width: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let word = [src[0], src[1], src[2], src[3]];
+    for at in (0..width).step_by(4) {
+        out[at..at + 4].copy_from_slice(&word);
+    }
+    out
+}
+
+fn half_to_f32(bits: u16) -> u32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1f;
+    let frac = u32::from(bits & 0x03ff);
+    match exp {
+        0 if frac == 0 => sign,
+        0 => {
+            let mut f = frac;
+            let mut e = -14i32;
+            while f & 0x400 == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (f << 13)
+        }
+        31 => sign | 0x7f80_0000 | (frac << 13),
+        _ => sign | (u32::from(exp + 112) << 23) | (frac << 13),
+    }
+}
+
+fn round_increment(sign: bool, mode: u8, retained: u32, discarded: u32, halfway: u32) -> bool {
+    if discarded == 0 { return false; }
+    match mode & 3 {
+        0 => discarded > halfway || (discarded == halfway && retained & 1 != 0),
+        1 => sign,
+        2 => !sign,
+        _ => false,
+    }
+}
+
+fn f32_to_half(bits: u32, mode: u8) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let negative = sign != 0;
+    let exp32 = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp32 == 255 {
+        if frac == 0 { return sign | 0x7c00; }
+        let payload = (frac >> 13) as u16;
+        return sign | 0x7c00 | payload.max(1) | 0x0200;
+    }
+    if exp32 == 0 && frac == 0 { return sign; }
+
+    let unbiased = if exp32 == 0 { -126 } else { exp32 - 127 };
+    let significand = if exp32 == 0 { frac } else { frac | 0x80_0000 };
+    if unbiased > 15 {
+        return match mode & 3 {
+            1 if !negative => sign | 0x7bff,
+            2 if negative => sign | 0x7bff,
+            3 => sign | 0x7bff,
+            _ => sign | 0x7c00,
+        };
+    }
+
+    if unbiased >= -14 {
+        let half_exp = (unbiased + 15) as u16;
+        let retained = significand >> 13;
+        let discarded = significand & 0x1fff;
+        let mut rounded = retained + u32::from(round_increment(negative, mode, retained, discarded, 0x1000));
+        let mut out_exp = half_exp;
+        if rounded >= 0x800 {
+            rounded = 0x400;
+            out_exp += 1;
+        }
+        if out_exp >= 31 {
+            return match mode & 3 {
+                1 if !negative => sign | 0x7bff,
+                2 if negative => sign | 0x7bff,
+                3 => sign | 0x7bff,
+                _ => sign | 0x7c00,
+            };
+        }
+        sign | (out_exp << 10) | ((rounded as u16) & 0x03ff)
+    } else {
+        let shift = (-(unbiased + 1)).clamp(14, 31) as u32;
+        let retained = significand >> shift;
+        let discarded_mask = (1u32 << shift) - 1;
+        let discarded = significand & discarded_mask;
+        let halfway = 1u32 << (shift - 1);
+        let rounded = retained + u32::from(round_increment(negative, mode, retained, discarded, halfway));
+        if rounded >= 0x400 { sign | 0x0400 } else { sign | rounded as u16 }
+    }
+}
+
+fn emulate_f16c(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    match ins.mnemonic() {
+        Mnemonic::Vcvtph2ps => {
+            let Some(src) = read_vector_operand(ctx, ins, 1, 16) else { return false };
+            let dst = ins.op0_register();
+            if !dst.is_ymm() { return false; }
+            let mut out = [0u8; 32];
+            for i in 0..8 {
+                let h = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                out[i * 4..i * 4 + 4].copy_from_slice(&half_to_f32(h).to_le_bytes());
+            }
+            write_vec_reg(ctx, dst.number() as usize, &out, 32)
+        }
+        Mnemonic::Vcvtps2ph => {
+            let Some(src) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+            let mut mode = ins.immediate8();
+            if mode & 4 != 0 {
+                mode = ((ctx.MxCsr >> 13) & 3) as u8;
+            }
+            let mut out = [0u8; 32];
+            for i in 0..8 {
+                let f = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
+                out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_half(f, mode).to_le_bytes());
+            }
+            write_vector_operand(ctx, ins, 0, &out, 16)
+        }
+        _ => false,
+    }
+}
+
+fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    let dst = ins.op0_register();
+    if !dst.is_xmm() && !dst.is_ymm() { return false; }
+    let width = if dst.is_ymm() { 32 } else { 16 };
+    let Some(kind) = binary_kind(ins.mnemonic()) else {
+        return match ins.mnemonic() {
+            Mnemonic::Vpslld | Mnemonic::Vpsrld | Mnemonic::Vpsrad => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let amount = if matches!(ins.op2_kind(), OpKind::Immediate8 | OpKind::Immediate8_2nd) {
+                    u32::from(ins.immediate8())
+                } else {
+                    let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                    lane(&b, 0, 4) as u32
+                };
+                let out = shift_dwords(&a, width, amount,
+                    ins.mnemonic() == Mnemonic::Vpsrad,
+                    ins.mnemonic() == Mnemonic::Vpslld);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpshufb => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = shuffle_bytes(&a, &b, width);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpshufd => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let out = shuffle_dwords(&a, width, ins.immediate8());
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vperm2i128 if width == 32 => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, 32) else { return false };
+                let out = permute2x128(&a, &b, ins.immediate8());
+                write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vpermq if width == 32 => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+                let out = permute_qwords(&a, ins.immediate8());
+                write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vpermd if width == 32 => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, 32) else { return false };
+                let out = permute_dwords(&a, &b);
+                write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vpbroadcastd => {
+                let src = match ins.op_kind(1) {
+                    OpKind::Memory => {
+                        let Some(address) = memory_address(ctx, ins) else { return false };
+                        let mut b = [0u8; 4];
+                        if !read_memory(ctx, address, &mut b) { return false; }
+                        let mut v = [0u8; 32];
+                        v[..4].copy_from_slice(&b);
+                        v
+                    }
+                    _ => {
+                        let Some(v) = read_vector_operand(ctx, ins, 1, 16) else { return false };
+                        v
+                    }
+                };
+                let out = broadcast_dword(&src, width);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            _ => false,
+        };
+    };
+    let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+    let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+    let out = do_binary(&a, &b, width, kind);
+    write_vec_reg(ctx, dst.number() as usize, &out, width)
+}
+
+/// Emulates one unsupported AVX2/F16C instruction. Returns true only when
+/// every required operand and state area was available and the context was
+/// updated. Unknown instructions continue to the ordinary crash reporter.
+pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> bool {
+    let rip = ctx.Rip;
+    let room = (PAGE_SIZE - (rip & (PAGE_SIZE - 1))).min(15) as usize;
+    if room == 0 { return false; }
+    let mut bytes = [0u8; 15];
+    // SAFETY: the processor fetched the instruction's first byte from this page;
+    // read no farther than the end of that page.
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    let mut decoder = Decoder::with_ip(64, &bytes[..room], rip, DecoderOptions::NONE);
+    let ins = decoder.decode();
+    if decoder.last_error() != DecoderError::None || ins.is_invalid() {
+        return false;
+    }
+    let handled = match ins.mnemonic() {
+        Mnemonic::Vcvtph2ps | Mnemonic::Vcvtps2ph => emulate_f16c(ctx, &ins),
+        _ => emulate_integer(ctx, &ins),
+    };
+    if handled {
+        ctx.Rip = ins.next_ip();
+    }
+    handled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_round_trip_representable_values() {
+        for (half, single) in [
+            (0x0000, 0x0000_0000), (0x8000, 0x8000_0000),
+            (0x3c00, 0x3f80_0000), (0xc000, 0xc000_0000),
+            (0x7bff, 0x477f_e000), (0x0400, 0x3880_0000),
+            (0x0001, 0x3380_0000),
+        ] {
+            assert_eq!(half_to_f32(half), single);
+            assert_eq!(f32_to_half(single, 0), half);
+        }
+    }
+
+    #[test]
+    fn half_rounding_and_special_values() {
+        assert_eq!(f32_to_half(0x3f80_0000, 0), 0x3c00);
+        assert_eq!(f32_to_half(0x7f80_0000, 0), 0x7c00);
+        assert_eq!(f32_to_half(0xff80_0000, 0), 0xfc00);
+        assert_eq!(f32_to_half(0x7fc0_0000, 0) & 0x7e00, 0x7e00);
+        assert_eq!(half_to_f32(0x7c00), 0x7f80_0000);
+        assert_eq!(half_to_f32(0xfc00), 0xff80_0000);
+    }
+}
