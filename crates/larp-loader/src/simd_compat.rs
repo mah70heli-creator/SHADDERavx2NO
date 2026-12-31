@@ -587,6 +587,83 @@ fn blend_bytes(a: &[u8; 32], b: &[u8; 32], mask: &[u8; 32], width: usize) -> [u8
     out
 }
 
+
+fn multiply_words(a: &[u8; 32], b: &[u8; 32], width: usize, mode: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(2) {
+        let x = lane(a, at, 2);
+        let y = lane(b, at, 2);
+        let value = match mode {
+            0 => ((signed_lane(x, 2).wrapping_mul(signed_lane(y, 2)) >> 16) as u64) & 0xffff,
+            1 => ((x * y) >> 16) & 0xffff,
+            _ => (((signed_lane(x, 2).wrapping_mul(signed_lane(y, 2)).wrapping_add(0x4000)) >> 15) as u64) & 0xffff,
+        };
+        put_lane(&mut out, at, 2, value);
+    }
+    out
+}
+
+fn multiply_even_dwords(a: &[u8; 32], b: &[u8; 32], width: usize, signed: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(8) {
+        let x = lane(a, at, 4);
+        let y = lane(b, at, 4);
+        let value = if signed {
+            signed_lane(x, 4).wrapping_mul(signed_lane(y, 4)) as u64
+        } else {
+            (x as u32 as u64) * (y as u32 as u64)
+        };
+        put_lane(&mut out, at, 8, value);
+    }
+    out
+}
+
+fn sign_lanes(a: &[u8; 32], signs: &[u8; 32], width: usize, element_bytes: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mask = if element_bytes == 8 { u64::MAX } else { (1u64 << (element_bytes * 8)) - 1 };
+    for at in (0..width).step_by(element_bytes) {
+        let value = lane(a, at, element_bytes);
+        let sign = signed_lane(lane(signs, at, element_bytes), element_bytes);
+        let result = if sign < 0 { value.wrapping_neg() & mask } else if sign == 0 { 0 } else { value };
+        put_lane(&mut out, at, element_bytes, result);
+    }
+    out
+}
+
+fn horizontal_add_sub(a: &[u8; 32], b: &[u8; 32], width: usize, element_bytes: usize, subtract: bool, saturate: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let per_lane = 16 / element_bytes;
+    let elems_out = per_lane / 2;
+    for base in (0..width).step_by(16) {
+        for (source_index, src) in [a, b].iter().enumerate() {
+            for i in 0..elems_out {
+                let x = signed_lane(lane(src, base + (i * 2) * element_bytes, element_bytes), element_bytes);
+                let y = signed_lane(lane(src, base + (i * 2 + 1) * element_bytes, element_bytes), element_bytes);
+                let mut value = if subtract { x.wrapping_sub(y) } else { x.wrapping_add(y) };
+                if saturate {
+                    let bits = element_bytes * 8;
+                    let min = -(1i64 << (bits - 1));
+                    let max = (1i64 << (bits - 1)) - 1;
+                    value = value.clamp(min, max);
+                }
+                let dst = base + (source_index * elems_out + i) * element_bytes;
+                put_lane(&mut out, dst, element_bytes, value as u64);
+            }
+        }
+    }
+    out
+}
+
+fn extend_lanes(src: &[u8; 32], width: usize, src_bytes: usize, dst_bytes: usize, signed: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..width / dst_bytes {
+        let value = lane(src, i * src_bytes, src_bytes);
+        let extended = if signed { signed_lane(value, src_bytes) as u64 } else { value };
+        put_lane(&mut out, i * dst_bytes, dst_bytes, extended);
+    }
+    out
+}
+
 fn half_to_f32(bits: u16) -> u32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = (bits >> 10) & 0x1f;
@@ -774,6 +851,55 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
             Mnemonic::Vpslldq | Mnemonic::Vpsrldq => {
                 let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
                 let out = shift_bytes(&a, width, ins.immediate8(), ins.mnemonic() == Mnemonic::Vpslldq);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpmulhw | Mnemonic::Vpmulhuw | Mnemonic::Vpmulhrsw => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let mode = match ins.mnemonic() { Mnemonic::Vpmulhw => 0, Mnemonic::Vpmulhuw => 1, _ => 2 };
+                let out = multiply_words(&a, &b, width, mode);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpmuldq | Mnemonic::Vpmuludq => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = multiply_even_dwords(&a, &b, width, ins.mnemonic() == Mnemonic::Vpmuldq);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpsignb | Mnemonic::Vpsignw | Mnemonic::Vpsignd => {
+                let elem = match ins.mnemonic() { Mnemonic::Vpsignb => 1, Mnemonic::Vpsignw => 2, _ => 4 };
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = sign_lanes(&a, &b, width, elem);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vphaddw | Mnemonic::Vphaddd | Mnemonic::Vphaddsw
+            | Mnemonic::Vphsubw | Mnemonic::Vphsubd | Mnemonic::Vphsubsw => {
+                let (elem, subtract, saturate) = match ins.mnemonic() {
+                    Mnemonic::Vphaddw => (2, false, false), Mnemonic::Vphaddd => (4, false, false),
+                    Mnemonic::Vphaddsw => (2, false, true), Mnemonic::Vphsubw => (2, true, false),
+                    Mnemonic::Vphsubd => (4, true, false), _ => (2, true, true),
+                };
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = horizontal_add_sub(&a, &b, width, elem, subtract, saturate);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpmovsxbw | Mnemonic::Vpmovsxbd | Mnemonic::Vpmovsxbq
+            | Mnemonic::Vpmovsxwd | Mnemonic::Vpmovsxwq | Mnemonic::Vpmovsxdq
+            | Mnemonic::Vpmovzxbw | Mnemonic::Vpmovzxbd | Mnemonic::Vpmovzxbq
+            | Mnemonic::Vpmovzxwd | Mnemonic::Vpmovzxwq | Mnemonic::Vpmovzxdq => {
+                let (src_bytes, dst_bytes, signed) = match ins.mnemonic() {
+                    Mnemonic::Vpmovsxbw => (1, 2, true), Mnemonic::Vpmovsxbd => (1, 4, true),
+                    Mnemonic::Vpmovsxbq => (1, 8, true), Mnemonic::Vpmovsxwd => (2, 4, true),
+                    Mnemonic::Vpmovsxwq => (2, 8, true), Mnemonic::Vpmovsxdq => (4, 8, true),
+                    Mnemonic::Vpmovzxbw => (1, 2, false), Mnemonic::Vpmovzxbd => (1, 4, false),
+                    Mnemonic::Vpmovzxbq => (1, 8, false), Mnemonic::Vpmovzxwd => (2, 4, false),
+                    Mnemonic::Vpmovzxwq => (2, 8, false), _ => (4, 8, false),
+                };
+                let source_width = (width / dst_bytes) * src_bytes;
+                let Some(a) = read_vector_operand(ctx, ins, 1, source_width) else { return false };
+                let out = extend_lanes(&a, width, src_bytes, dst_bytes, signed);
                 write_vec_reg(ctx, dst.number() as usize, &out, width)
             }
             Mnemonic::Vpshufb => {
