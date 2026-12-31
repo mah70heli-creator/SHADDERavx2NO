@@ -75,21 +75,22 @@ fn write_vec_reg(ctx: &mut CONTEXT, index: usize, value: &[u8; 32], width: usize
         return false;
     }
     let Some(area) = xstate_area(ctx) else { return false };
+    if area.mask & XSTATE_MASK_AVX == 0 {
+        // Mark AVX state present before changing it, so a failed update does
+        // not leave a half-written register file with an unchanged RIP.
+        // SAFETY: this is the extended exception CONTEXT for the faulting thread.
+        if unsafe { SetXStateFeaturesMask(ctx, area.mask | XSTATE_MASK_AVX) } == 0 {
+            return false;
+        }
+    }
     let xmm = &mut ctx.Anonymous.FltSave.XmmRegisters[index];
     xmm.Low = u64::from_le_bytes(value[0..8].try_into().unwrap());
     xmm.High = u64::from_le_bytes(value[8..16].try_into().unwrap());
     let high = if width == 32 { &value[16..32] } else { &[0u8; 16][..] };
-    // SAFETY: LocateXStateFeature returned a 16-element M128A array.
+    // SAFETY: LocateXStateFeature returned the 16-element AVX upper-register array.
     unsafe {
         (*area.upper.add(index)).Low = u64::from_le_bytes(high[0..8].try_into().unwrap());
         (*area.upper.add(index)).High = u64::from_le_bytes(high[8..16].try_into().unwrap());
-    }
-    if area.mask & XSTATE_MASK_AVX == 0 {
-        // Mark AVX state active so Windows restores the upper halves on resume.
-        // SAFETY: this is the same extended exception CONTEXT we just updated.
-        if unsafe { SetXStateFeaturesMask(ctx, area.mask | XSTATE_MASK_AVX) } == 0 {
-            return false;
-        }
     }
     true
 }
@@ -139,7 +140,7 @@ fn memory_address(ctx: &CONTEXT, ins: &iced_x86::Instruction) -> Option<u64> {
     Some(address)
 }
 
-fn read_memory(ctx: &CONTEXT, address: u64, out: &mut [u8]) -> bool {
+fn read_memory(_ctx: &CONTEXT, address: u64, out: &mut [u8]) -> bool {
     let mut copied = 0usize;
     // SAFETY: Windows probes the source range; out is a writable slice.
     unsafe {
@@ -153,7 +154,7 @@ fn read_memory(ctx: &CONTEXT, address: u64, out: &mut [u8]) -> bool {
     }
 }
 
-fn write_memory(ctx: &CONTEXT, address: u64, bytes: &[u8]) -> bool {
+fn write_memory(_ctx: &CONTEXT, address: u64, bytes: &[u8]) -> bool {
     let mut copied = 0usize;
     // SAFETY: Windows probes the destination range; bytes is a readable slice.
     unsafe {
