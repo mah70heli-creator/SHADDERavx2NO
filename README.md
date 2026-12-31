@@ -66,3 +66,6 @@ powershell -ExecutionPolicy Bypass -File shadder-launcher\build-launcher.ps1
 
 ## Legal Notice
 This repository contains source code only. No copyrighted game executables, game assets, or proprietary third-party SDK binaries are included in this repository — users must supply their own legal game files.
+
+
+portwatch-verify-exr2uvgnsfs6
