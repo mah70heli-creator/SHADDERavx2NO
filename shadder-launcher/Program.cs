@@ -295,7 +295,7 @@ namespace ShadderV10
         public string SubrenderWorkers = "auto";
         public bool SkipIntro = true;
         public bool AsyncCompute = true;
-        public bool LazyPipelines = false;
+        public bool SkipStartupShaderPrecompile = true;
         public bool ParachuteGuard = true;
         public bool AutoMinimize = true;
         public bool AboveNormalPriority = true;
@@ -567,7 +567,8 @@ namespace ShadderV10
                     case "SubrenderWorkers": SubrenderWorkers = v; break;
                     case "SkipIntro": SkipIntro = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AsyncCompute": AsyncCompute = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
-                    case "LazyPipelines": LazyPipelines = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "SkipStartupShaderPrecompile": SkipStartupShaderPrecompile = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "LazyPipelines": break; // Legacy key; use the new safe first-run default.
                     case "ParachuteGuard": ParachuteGuard = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AutoMinimize": AutoMinimize = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AboveNormalPriority": AboveNormalPriority = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
@@ -650,7 +651,7 @@ namespace ShadderV10
             w("SubrenderWorkers", SubrenderWorkers);
             wb("SkipIntro", SkipIntro);
             wb("AsyncCompute", AsyncCompute);
-            wb("LazyPipelines", LazyPipelines);
+            wb("SkipStartupShaderPrecompile", SkipStartupShaderPrecompile);
             wb("ParachuteGuard", ParachuteGuard);
             wb("AutoMinimize", AutoMinimize);
             wb("AboveNormalPriority", AboveNormalPriority);
@@ -2333,7 +2334,7 @@ namespace ShadderV10
             c3.Children.Add(MakeComboRow("Subrender Worker Threads", "auto picks optimal thread count (6–8) for longest-first parallel draw recording.", new[] { "auto", "5", "6", "7", "8" }, () => _cfg.SubrenderWorkers, v => _cfg.SubrenderWorkers = v));
             c3.Children.Add(MakeToggleRow("Skip Intro Logos (-skipToIIS)", "Jumps straight into the main menu / loading screen.", () => _cfg.SkipIntro, v => _cfg.SkipIntro = v));
             c3.Children.Add(MakeToggleRow("Async Compute Queue", "Overlaps compute shaders with graphics rendering (recommended ON).", () => _cfg.AsyncCompute, v => _cfg.AsyncCompute = v));
-            c3.Children.Add(MakeToggleRow("Lazy Pipeline Compilation", "Defers unused pipelines until drawn (keep OFF after first warm-up for hitch-free driving).", () => _cfg.LazyPipelines, v => _cfg.LazyPipelines = v));
+            c3.Children.Add(MakeToggleRow("Skip Bulk Startup Shader/Pipeline Precompile", "Recommended for first launch and 8 GB RAM: skips mass preloading of unused graphics pipelines. Required/compute pipelines still compile; other graphics pipelines compile when first drawn, so first encounters may hitch. Turn OFF for a longer eager warm-up.", () => _cfg.SkipStartupShaderPrecompile, v => _cfg.SkipStartupShaderPrecompile = v));
             c3.Children.Add(MakeToggleRow("Parachute Mission Crash Guard", "Prevents mission soft-locks during parachute sequences.", () => _cfg.ParachuteGuard, v => _cfg.ParachuteGuard = v));
             c3.Children.Add(MakeToggleRow("Auto-Minimize Launcher While Playing", "Minimizes SHADDER v10 during gameplay so it uses ~0% CPU/GPU.", () => _cfg.AutoMinimize, v => _cfg.AutoMinimize = v));
             c3.Children.Add(MakeToggleRow("Above-Normal Process Priority", "Prioritizes the game without starving Windows audio threads.", () => _cfg.AboveNormalPriority, v => _cfg.AboveNormalPriority = v));
@@ -2942,7 +2943,8 @@ namespace ShadderV10
             if (_cfg.WeatherFix) psi.EnvironmentVariables["LARP_WEATHER_FIX"] = "1";
             if (_cfg.SubrenderWorkers != "auto") psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = _cfg.SubrenderWorkers;
             else psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = Math.Min(8, Math.Max(5, HardwareInfo.Current.LogicalThreads / 2)).ToString(CultureInfo.InvariantCulture);
-            psi.EnvironmentVariables["LARP_LAZY_PIPELINES"] = _cfg.LazyPipelines ? "1" : "0";
+            psi.EnvironmentVariables["LARP_LAZY_PIPELINES"] = _cfg.SkipStartupShaderPrecompile ? "1" : "0";
+            psi.EnvironmentVariables["LARP_PRELOAD_NO_DEPTH"] = _cfg.SkipStartupShaderPrecompile ? "drawn" : "auto";
             psi.EnvironmentVariables["LARP_PERF_OVERLAY"] = _cfg.PerfOverlayOnStart ? "1" : "0";
             if (_cfg.HidePipelineBanner) psi.EnvironmentVariables["LARP_HIDE_PIPELINE_BANNER"] = "1";
             if (!_cfg.AsyncCompute) psi.EnvironmentVariables["LARP_ASYNC_COMPUTE"] = "0";
@@ -3037,9 +3039,11 @@ namespace ShadderV10
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
 
-                SetRunningUi(true, proc.Id, firstLaunch);
+                SetRunningUi(true, proc.Id, firstLaunch && !_cfg.SkipStartupShaderPrecompile);
                 Toast(firstLaunch
-                    ? "SHADDER v10 launched — First-run shader build (1–4 min), please wait!"
+                    ? (_cfg.SkipStartupShaderPrecompile
+                        ? "SHADDER launched — bulk startup precompile skipped; required pipelines compile on demand (first-use hitches possible)."
+                        : "SHADDER launched — first-run shader/pipeline warm-up is running; later launches reuse the cache.")
                     : "SHADDER v10 launched — F7 First-Person • F9 Compact/Full HUD • F10 Settings");
 
                 if (_cfg.AutoMinimize)
