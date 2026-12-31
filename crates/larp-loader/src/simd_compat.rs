@@ -51,7 +51,7 @@ fn xstate_area(ctx: &mut CONTEXT) -> Option<XStateArea> {
 }
 
 fn read_vec_reg(ctx: &mut CONTEXT, index: usize, width: usize) -> Option<[u8; 32]> {
-    if index >= 16 || !matches!(width, 16 | 32) {
+    if index >= 16 || !matches!(width, 8 | 16 | 32) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -816,11 +816,12 @@ fn align_right_bytes(a: &[u8; 32], b: &[u8; 32], width: usize, amount: u8) -> [u
 fn emulate_maskmov(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
     let element_bytes = if ins.mnemonic() == Mnemonic::Vpmaskmovq { 8 } else { 4 };
     if ins.op_kind(0) == OpKind::Memory {
-        let data_reg = ins.op_register(1);
+        // Store encoding is mem, mask, data (the load form is dst, mask, mem).
+        let data_reg = ins.op_register(2);
         if !(data_reg.is_xmm() || data_reg.is_ymm()) { return false; }
         let width = if data_reg.is_ymm() { 32 } else { 16 };
-        let Some(data) = read_vector_operand(ctx, ins, 1, width) else { return false };
-        let Some(mask) = read_vector_operand(ctx, ins, 2, width) else { return false };
+        let Some(data) = read_vector_operand(ctx, ins, 2, width) else { return false };
+        let Some(mask) = read_vector_operand(ctx, ins, 1, width) else { return false };
         let Some(base) = memory_address(ctx, ins) else { return false };
         // Probe all active lanes before committing stores to avoid partial writes.
         for at in (0..width).step_by(element_bytes) {
