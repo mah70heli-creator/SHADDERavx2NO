@@ -1,5 +1,9 @@
 name: Sandy Bridge baseline build
 
+concurrency:
+  group: sandy-bridge-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
   push:
@@ -38,16 +42,25 @@ jobs:
           $env:RUSTFLAGS = "-C target-cpu=x86-64"
           cargo test --locked -p larp-loader simd_compat::tests
 
+      - name: Build WPF launcher
+        shell: pwsh
+        run: |
+          & .\shadder-launcher\build-launcher.ps1
+          if (!(Test-Path .\shadder-launcher\Shadder.exe)) {
+            throw "Launcher build did not produce Shadder.exe"
+          }
+
       - name: Stage engine
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/shadder-v10-engine.exe dist/
+          Copy-Item shadder-launcher/Shadder.exe dist/
 
       - name: Upload engine artifact
         uses: actions/upload-artifact@v4
         with:
           name: shadder-v10-sandy-bridge-baseline
-          path: dist/shadder-v10-engine.exe
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
