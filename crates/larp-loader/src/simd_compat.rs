@@ -452,28 +452,44 @@ fn f32_to_half(bits: u32, mode: u8) -> u16 {
 fn emulate_f16c(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
     match ins.mnemonic() {
         Mnemonic::Vcvtph2ps => {
-            let Some(src) = read_vector_operand(ctx, ins, 1, 16) else { return false };
             let dst = ins.op0_register();
-            if !dst.is_ymm() { return false; }
+            let width = if dst.is_ymm() { 32 } else if dst.is_xmm() { 16 } else { return false };
+            let count = width / 4;
+            let source_bytes = count * 2;
+            let Some(src) = read_vector_operand(ctx, ins, 1, source_bytes) else { return false };
             let mut out = [0u8; 32];
-            for i in 0..8 {
+            for i in 0..count {
                 let h = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
                 out[i * 4..i * 4 + 4].copy_from_slice(&half_to_f32(h).to_le_bytes());
             }
-            write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            write_vec_reg(ctx, dst.number() as usize, &out, width)
         }
         Mnemonic::Vcvtps2ph => {
-            let Some(src) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+            let src_reg = ins.op_register(1);
+            let width = if src_reg.is_ymm() { 32 } else if src_reg.is_xmm() { 16 } else { return false };
+            let count = width / 4;
+            let Some(src) = read_vector_operand(ctx, ins, 1, width) else { return false };
             let mut mode = ins.immediate8();
             if mode & 4 != 0 {
                 mode = ((ctx.MxCsr >> 13) & 3) as u8;
             }
             let mut out = [0u8; 32];
-            for i in 0..8 {
+            for i in 0..count {
                 let f = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
                 out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_half(f, mode).to_le_bytes());
             }
-            write_vector_operand(ctx, ins, 0, &out, 16)
+            let out_bytes = count * 2;
+            match ins.op_kind(0) {
+                OpKind::Memory => {
+                    let Some(address) = memory_address(ctx, ins) else { return false };
+                    write_memory(ctx, address, &out[..out_bytes])
+                }
+                OpKind::Register => {
+                    let dst = ins.op_register(0);
+                    dst.is_xmm() && write_vec_reg(ctx, dst.number() as usize, &out, 16)
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
