@@ -795,6 +795,76 @@ fn emulate_f16c(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
 }
 
 
+
+fn align_right_bytes(a: &[u8; 32], b: &[u8; 32], width: usize, amount: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for base in (0..width).step_by(16) {
+        for i in 0..16 {
+            let source = i + usize::from(amount);
+            out[base + i] = if source < 16 {
+                b[base + source]
+            } else if source < 32 {
+                a[base + source - 16]
+            } else {
+                0
+            };
+        }
+    }
+    out
+}
+
+fn emulate_maskmov(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    let element_bytes = if ins.mnemonic() == Mnemonic::Vpmaskmovq { 8 } else { 4 };
+    if ins.op_kind(0) == OpKind::Memory {
+        let data_reg = ins.op_register(1);
+        if !(data_reg.is_xmm() || data_reg.is_ymm()) { return false; }
+        let width = if data_reg.is_ymm() { 32 } else { 16 };
+        let Some(data) = read_vector_operand(ctx, ins, 1, width) else { return false };
+        let Some(mask) = read_vector_operand(ctx, ins, 2, width) else { return false };
+        let Some(base) = memory_address(ctx, ins) else { return false };
+        // Probe all active lanes before committing stores to avoid partial writes.
+        for at in (0..width).step_by(element_bytes) {
+            let lane_mask = lane(&mask, at, element_bytes);
+            if lane_mask >> (element_bytes * 8 - 1) != 0 {
+                let address = base.wrapping_add(at as u64);
+                let mut probe = [0u8; 8];
+                if !read_memory(ctx, address, &mut probe[..element_bytes]) {
+                    // The destination may be write-only; the actual store below
+                    // is the authoritative access check.
+                    let mut byte = [0u8; 1];
+                    if !read_memory(ctx, address, &mut byte) { return false; }
+                }
+            }
+        }
+        for at in (0..width).step_by(element_bytes) {
+            let lane_mask = lane(&mask, at, element_bytes);
+            if lane_mask >> (element_bytes * 8 - 1) != 0 {
+                let address = base.wrapping_add(at as u64);
+                if !write_memory(ctx, address, &data[at..at + element_bytes]) { return false; }
+            }
+        }
+        true
+    } else {
+        let dst = ins.op0_register();
+        if !(dst.is_xmm() || dst.is_ymm()) { return false; }
+        let width = if dst.is_ymm() { 32 } else { 16 };
+        let Some(mask) = read_vector_operand(ctx, ins, 1, width) else { return false };
+        let Some(address) = memory_address(ctx, ins) else { return false };
+        let mut out = [0u8; 32];
+        for at in (0..width).step_by(element_bytes) {
+            let lane_mask = lane(&mask, at, element_bytes);
+            if lane_mask >> (element_bytes * 8 - 1) != 0 {
+                let mut bytes = [0u8; 8];
+                if !read_memory(ctx, address.wrapping_add(at as u64), &mut bytes[..element_bytes]) {
+                    return false;
+                }
+                out[at..at + element_bytes].copy_from_slice(&bytes[..element_bytes]);
+            }
+        }
+        write_vec_reg(ctx, dst.number() as usize, &out, width)
+    }
+}
+
 fn emulate_gather(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
     let dst = ins.op0_register();
     let width = if dst.is_ymm() { 32 } else if dst.is_xmm() { 16 } else { return false };
@@ -869,6 +939,9 @@ fn emulate_gather(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
 }
 
 fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    if matches!(ins.mnemonic(), Mnemonic::Vpmaskmovd | Mnemonic::Vpmaskmovq) {
+        return emulate_maskmov(ctx, ins);
+    }
     if matches!(ins.mnemonic(),
         Mnemonic::Vpgatherdd | Mnemonic::Vpgatherdq | Mnemonic::Vpgatherqd | Mnemonic::Vpgatherqq
         | Mnemonic::Vgatherdps | Mnemonic::Vgatherdpd | Mnemonic::Vgatherqps | Mnemonic::Vgatherqpd
@@ -998,6 +1071,23 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
                 let Some(b) = read_vector_operand(ctx, ins, 2, 32) else { return false };
                 let out = permute2x128(&a, &b, ins.immediate8());
                 write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vpermpd if width == 32 => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+                let out = permute_qwords(&a, ins.immediate8());
+                write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vpermps if width == 32 => {
+                let Some(indices) = read_vector_operand(ctx, ins, 1, 32) else { return false };
+                let Some(data) = read_vector_operand(ctx, ins, 2, 32) else { return false };
+                let out = permute_dwords(&data, &indices);
+                write_vec_reg(ctx, dst.number() as usize, &out, 32)
+            }
+            Mnemonic::Vpalignr => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = align_right_bytes(&a, &b, width, ins.immediate8());
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
             }
             Mnemonic::Vpermq if width == 32 => {
                 let Some(a) = read_vector_operand(ctx, ins, 1, 32) else { return false };
