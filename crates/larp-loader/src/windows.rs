@@ -489,22 +489,31 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                tracing::info!("title startup: main thread entered its start routine");
                 on_start();
+                tracing::info!("title startup: thread placement and console CPU mode complete");
                 #[cfg(feature = "diagnostics")]
                 crate::tls_watch::arm_this_thread();
                 for (name, dll) in &dlls {
+                    tracing::info!(dll = %name, "title startup: attaching imported title DLL");
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+                    tracing::info!(dll = %name, "title startup: imported title DLL attached");
                 }
+                tracing::info!("title startup: running executable TLS callbacks");
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+                tracing::info!("title startup: executable TLS callbacks complete");
                 crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =
                     unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
+                tracing::info!("title startup: entering game executable entry point");
                 // SAFETY: forwarded from the caller of `spawn_main`.
-                Ok(unsafe { entry(std::ptr::null_mut()) })
+                let code = unsafe { entry(std::ptr::null_mut()) };
+                tracing::info!(code, "title startup: game executable entry point returned");
+                Ok(code)
             })
             .context("spawning title main thread")
     }
