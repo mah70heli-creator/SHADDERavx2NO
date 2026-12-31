@@ -297,6 +297,7 @@ namespace ShadderV10
         public bool AsyncCompute = true;
         public bool SkipStartupShaderPrecompile = true;
         public bool VerboseRuntimeLogging = true;
+        public bool DisableOptionalModsForStartupTest = true;
         public bool ParachuteGuard = true;
         public bool AutoMinimize = true;
         public bool AboveNormalPriority = true;
@@ -570,6 +571,7 @@ namespace ShadderV10
                     case "AsyncCompute": AsyncCompute = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "SkipStartupShaderPrecompile": SkipStartupShaderPrecompile = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "VerboseRuntimeLogging": VerboseRuntimeLogging = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "DisableOptionalModsForStartupTest": DisableOptionalModsForStartupTest = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "LazyPipelines": break; // Legacy key; use the new safe first-run default.
                     case "ParachuteGuard": ParachuteGuard = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AutoMinimize": AutoMinimize = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
@@ -655,6 +657,7 @@ namespace ShadderV10
             wb("AsyncCompute", AsyncCompute);
             wb("SkipStartupShaderPrecompile", SkipStartupShaderPrecompile);
             wb("VerboseRuntimeLogging", VerboseRuntimeLogging);
+            wb("DisableOptionalModsForStartupTest", DisableOptionalModsForStartupTest);
             wb("ParachuteGuard", ParachuteGuard);
             wb("AutoMinimize", AutoMinimize);
             wb("AboveNormalPriority", AboveNormalPriority);
@@ -2348,6 +2351,7 @@ namespace ShadderV10
             c3.Children.Add(MakeToggleRow("Async Compute Queue", "Overlaps compute shaders with graphics rendering (recommended ON).", () => _cfg.AsyncCompute, v => _cfg.AsyncCompute = v));
             c3.Children.Add(MakeToggleRow("Skip Bulk Startup Shader/Pipeline Precompile", "Recommended for first launch and 8 GB RAM: skips mass preloading of unused graphics pipelines. Required/compute pipelines still compile; other graphics pipelines compile when first drawn, so first encounters may hitch. Turn OFF for a longer eager warm-up.", () => _cfg.SkipStartupShaderPrecompile, v => _cfg.SkipStartupShaderPrecompile = v));
             c3.Children.Add(MakeToggleRow("Verbose Runtime Logging (Debug)", "Writes detailed engine startup diagnostics to logs\\. Keep ON while troubleshooting a missing game window; debug logs are larger.", () => _cfg.VerboseRuntimeLogging, v => _cfg.VerboseRuntimeLogging = v));
+            c3.Children.Add(MakeToggleRow("Disable Optional Mods (Startup Test)", "ON for the compatibility test: skips all DLL/ASI mods including shadder_radio and WorldSmith. Built-in SHADDER hooks remain active. Turn OFF after testing to load your mods again.", () => _cfg.DisableOptionalModsForStartupTest, v => _cfg.DisableOptionalModsForStartupTest = v));
             c3.Children.Add(MakeToggleRow("Parachute Mission Crash Guard", "Prevents mission soft-locks during parachute sequences.", () => _cfg.ParachuteGuard, v => _cfg.ParachuteGuard = v));
             c3.Children.Add(MakeToggleRow("Auto-Minimize Launcher While Playing", "Minimizes SHADDER v10 during gameplay so it uses ~0% CPU/GPU.", () => _cfg.AutoMinimize, v => _cfg.AutoMinimize = v));
             c3.Children.Add(MakeToggleRow("Above-Normal Process Priority", "Prioritizes the game without starving Windows audio threads.", () => _cfg.AboveNormalPriority, v => _cfg.AboveNormalPriority = v));
@@ -2978,6 +2982,7 @@ namespace ShadderV10
                 bool anyOtherMod = Directory.Exists(modsDir) && Directory.GetFiles(modsDir, "*.dll").Length > 0;
                 if (!anyOtherMod) psi.EnvironmentVariables["LARP_NO_MODS"] = "1";
             }
+            if (_cfg.DisableOptionalModsForStartupTest) psi.EnvironmentVariables["LARP_NO_MODS"] = "1";
 
             if (_cfg.DsInput == "native") { psi.EnvironmentVariables["LARP_DUALSENSE"] = "native"; psi.EnvironmentVariables["LARP_DS_SDL"] = "0"; }
             else if (_cfg.DsInput == "sdl") { psi.EnvironmentVariables["LARP_DUALSENSE"] = "auto"; psi.EnvironmentVariables["LARP_DS_SDL"] = "1"; }
@@ -3004,6 +3009,7 @@ namespace ShadderV10
                     "# Arguments: " + args.ToString() + "\r\n" +
                     "# Log level: " + (_cfg.VerboseRuntimeLogging ? "debug" : "info") + "\r\n" +
                     "# Timed thread snapshots: " + (_cfg.VerboseRuntimeLogging ? "15,35,60,90,120 seconds" : "off") + "\r\n" +
+                    "# Optional mods: " + (_cfg.DisableOptionalModsForStartupTest ? "disabled (startup compatibility test)" : "enabled") + "\r\n" +
                     "# Startup window watch: enabled; launcher will not minimize until a visible game window is found.\r\n",
                     new UTF8Encoding(false));
 
@@ -3062,6 +3068,7 @@ namespace ShadderV10
                 proc.BeginErrorReadLine();
 
                 SetRunningUi(true, proc.Id, firstLaunch && !_cfg.SkipStartupShaderPrecompile);
+                if (_cfg.DisableOptionalModsForStartupTest) Toast("Compatibility startup: optional DLL/ASI mods skipped; stack snapshots enabled in debug logging.");
                 Toast(firstLaunch
                     ? (_cfg.SkipStartupShaderPrecompile
                         ? "SHADDER launched — bulk startup precompile skipped; required pipelines compile on demand (first-use hitches possible)."
