@@ -55,7 +55,7 @@ fn read_vec_reg(ctx: &mut CONTEXT, index: usize, width: usize) -> Option<[u8; 32
         return None;
     }
     let mut out = [0u8; 32];
-    let xmm = *ctx.Anonymous.FltSave.XmmRegisters.get(index)?;
+    let xmm = unsafe { *ctx.Anonymous.FltSave.XmmRegisters.get(index)? };
     out[0..8].copy_from_slice(&xmm.Low.to_le_bytes());
     out[8..16].copy_from_slice(&xmm.High.to_le_bytes());
     if width == 32 {
@@ -85,17 +85,17 @@ fn write_vec_reg(ctx: &mut CONTEXT, index: usize, value: &[u8; 32], width: usize
     }
     let xmm = &mut ctx.Anonymous.FltSave.XmmRegisters[index];
     xmm.Low = u64::from_le_bytes(value[0..8].try_into().unwrap());
-    xmm.High = u64::from_le_bytes(value[8..16].try_into().unwrap());
+    xmm.High = u64::from_le_bytes(value[8..16].try_into().unwrap()) as i64;
     let high = if width == 32 { &value[16..32] } else { &[0u8; 16][..] };
     // SAFETY: LocateXStateFeature returned the 16-element AVX upper-register array.
     unsafe {
         (*area.upper.add(index)).Low = u64::from_le_bytes(high[0..8].try_into().unwrap());
-        (*area.upper.add(index)).High = u64::from_le_bytes(high[8..16].try_into().unwrap());
+        (*area.upper.add(index)).High = u64::from_le_bytes(high[8..16].try_into().unwrap()) as i64;
     }
     true
 }
 
-fn gpr(ctx: &CONTEXT, number: u32) -> Option<u64> {
+fn gpr(ctx: &CONTEXT, number: usize) -> Option<u64> {
     Some(match number {
         0 => ctx.Rax, 1 => ctx.Rcx, 2 => ctx.Rdx, 3 => ctx.Rbx,
         4 => ctx.Rsp, 5 => ctx.Rbp, 6 => ctx.Rsi, 7 => ctx.Rdi,
