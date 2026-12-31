@@ -23,6 +23,7 @@
 
 pub mod callhook;
 mod console_insn;
+mod simd_compat;
 mod crash;
 mod parachute_guard;
 mod detour;

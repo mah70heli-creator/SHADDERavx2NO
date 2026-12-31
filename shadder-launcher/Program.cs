@@ -295,7 +295,9 @@ namespace ShadderV10
         public string SubrenderWorkers = "auto";
         public bool SkipIntro = true;
         public bool AsyncCompute = true;
-        public bool LazyPipelines = false;
+        public bool SkipStartupShaderPrecompile = true;
+        public bool VerboseRuntimeLogging = true;
+        public bool DisableOptionalModsForStartupTest = true;
         public bool ParachuteGuard = true;
         public bool AutoMinimize = true;
         public bool AboveNormalPriority = true;
@@ -567,7 +569,10 @@ namespace ShadderV10
                     case "SubrenderWorkers": SubrenderWorkers = v; break;
                     case "SkipIntro": SkipIntro = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AsyncCompute": AsyncCompute = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
-                    case "LazyPipelines": LazyPipelines = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "SkipStartupShaderPrecompile": SkipStartupShaderPrecompile = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "VerboseRuntimeLogging": VerboseRuntimeLogging = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "DisableOptionalModsForStartupTest": DisableOptionalModsForStartupTest = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    case "LazyPipelines": break; // Legacy key; use the new safe first-run default.
                     case "ParachuteGuard": ParachuteGuard = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AutoMinimize": AutoMinimize = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     case "AboveNormalPriority": AboveNormalPriority = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase); break;
@@ -650,7 +655,9 @@ namespace ShadderV10
             w("SubrenderWorkers", SubrenderWorkers);
             wb("SkipIntro", SkipIntro);
             wb("AsyncCompute", AsyncCompute);
-            wb("LazyPipelines", LazyPipelines);
+            wb("SkipStartupShaderPrecompile", SkipStartupShaderPrecompile);
+            wb("VerboseRuntimeLogging", VerboseRuntimeLogging);
+            wb("DisableOptionalModsForStartupTest", DisableOptionalModsForStartupTest);
             wb("ParachuteGuard", ParachuteGuard);
             wb("AutoMinimize", AutoMinimize);
             wb("AboveNormalPriority", AboveNormalPriority);
@@ -672,6 +679,15 @@ namespace ShadderV10
         private readonly string _engineExe;
         private readonly string _configPath;
         private readonly ShadderConfig _cfg;
+
+        private const int SW_RESTORE = 9;
+        private const int SW_SHOW = 5;
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         private readonly List<BitmapImage> _artworkImages = new List<BitmapImage>();
         private int _thumbScrollOffset = 0;
@@ -2333,7 +2349,9 @@ namespace ShadderV10
             c3.Children.Add(MakeComboRow("Subrender Worker Threads", "auto picks optimal thread count (6–8) for longest-first parallel draw recording.", new[] { "auto", "5", "6", "7", "8" }, () => _cfg.SubrenderWorkers, v => _cfg.SubrenderWorkers = v));
             c3.Children.Add(MakeToggleRow("Skip Intro Logos (-skipToIIS)", "Jumps straight into the main menu / loading screen.", () => _cfg.SkipIntro, v => _cfg.SkipIntro = v));
             c3.Children.Add(MakeToggleRow("Async Compute Queue", "Overlaps compute shaders with graphics rendering (recommended ON).", () => _cfg.AsyncCompute, v => _cfg.AsyncCompute = v));
-            c3.Children.Add(MakeToggleRow("Lazy Pipeline Compilation", "Defers unused pipelines until drawn (keep OFF after first warm-up for hitch-free driving).", () => _cfg.LazyPipelines, v => _cfg.LazyPipelines = v));
+            c3.Children.Add(MakeToggleRow("Skip Bulk Startup Shader/Pipeline Precompile", "Recommended for first launch and 8 GB RAM: skips mass preloading of unused graphics pipelines. Required/compute pipelines still compile; other graphics pipelines compile when first drawn, so first encounters may hitch. Turn OFF for a longer eager warm-up.", () => _cfg.SkipStartupShaderPrecompile, v => _cfg.SkipStartupShaderPrecompile = v));
+            c3.Children.Add(MakeToggleRow("Verbose Runtime Logging (Debug)", "Writes detailed engine startup diagnostics to logs\\. Keep ON while troubleshooting a missing game window; debug logs are larger.", () => _cfg.VerboseRuntimeLogging, v => _cfg.VerboseRuntimeLogging = v));
+            c3.Children.Add(MakeToggleRow("Disable Optional Mods (Startup Test)", "ON for the compatibility test: skips all DLL/ASI mods including shadder_radio and WorldSmith. Built-in SHADDER hooks remain active. Turn OFF after testing to load your mods again.", () => _cfg.DisableOptionalModsForStartupTest, v => _cfg.DisableOptionalModsForStartupTest = v));
             c3.Children.Add(MakeToggleRow("Parachute Mission Crash Guard", "Prevents mission soft-locks during parachute sequences.", () => _cfg.ParachuteGuard, v => _cfg.ParachuteGuard = v));
             c3.Children.Add(MakeToggleRow("Auto-Minimize Launcher While Playing", "Minimizes SHADDER v10 during gameplay so it uses ~0% CPU/GPU.", () => _cfg.AutoMinimize, v => _cfg.AutoMinimize = v));
             c3.Children.Add(MakeToggleRow("Above-Normal Process Priority", "Prioritizes the game without starving Windows audio threads.", () => _cfg.AboveNormalPriority, v => _cfg.AboveNormalPriority = v));
@@ -2505,6 +2523,7 @@ namespace ShadderV10
             g2.Children.Add(MakeActionTile(ICO_FOLDER, "#C084FC", "Open Local Saves Folder", "Browse local data\\ saves folder", () => OpenFolder(_cfg.DataDir)));
             g2.Children.Add(MakeActionTile(ICO_FOLDER, "#F472B6", "Open Shader Cache Folder", "Browse local cache\\ shader & DirectStorage folder", () => OpenFolder(_cfg.CacheDir)));
             g2.Children.Add(MakeActionTile(ICO_FOLDER, "#FBBF24", "Open Logs & Telemetry Folder", "Browse local logs\\ & session history", () => OpenFolder(_cfg.LogDir)));
+            g2.Children.Add(MakeActionTile(ICO_CHART, "#38BDF8", "Open Latest Runtime Log", "Open the current or newest engine log for troubleshooting", OpenLatestLog));
             g2.Children.Add(MakeActionTile(ICO_FOLDER, "#60A5FA", "Import Existing Saves Folder...", "One-way copy of saves from any previous install into SHADDER v10", ImportSavesFromFolder));
             c3.Children.Add(g2);
 
@@ -2866,7 +2885,8 @@ namespace ShadderV10
             }
             foreach (var k in stale) psi.EnvironmentVariables.Remove(k);
 
-            psi.EnvironmentVariables["LARP_LOG"] = "info";
+            psi.EnvironmentVariables["LARP_LOG"] = _cfg.VerboseRuntimeLogging ? "debug" : "info";
+            if (_cfg.VerboseRuntimeLogging) psi.EnvironmentVariables["LARP_STACKS"] = "15,35,60,90,120";
             psi.EnvironmentVariables["NO_COLOR"] = "1";
             psi.EnvironmentVariables["LARP_GAME_DIR"] = System.IO.Path.GetDirectoryName(_cfg.GameExe);
             psi.EnvironmentVariables["LARP_DATA_DIR"] = _cfg.DataDir;
@@ -2942,7 +2962,8 @@ namespace ShadderV10
             if (_cfg.WeatherFix) psi.EnvironmentVariables["LARP_WEATHER_FIX"] = "1";
             if (_cfg.SubrenderWorkers != "auto") psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = _cfg.SubrenderWorkers;
             else psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = Math.Min(8, Math.Max(5, HardwareInfo.Current.LogicalThreads / 2)).ToString(CultureInfo.InvariantCulture);
-            psi.EnvironmentVariables["LARP_LAZY_PIPELINES"] = _cfg.LazyPipelines ? "1" : "0";
+            psi.EnvironmentVariables["LARP_LAZY_PIPELINES"] = _cfg.SkipStartupShaderPrecompile ? "1" : "0";
+            psi.EnvironmentVariables["LARP_PRELOAD_NO_DEPTH"] = _cfg.SkipStartupShaderPrecompile ? "drawn" : "auto";
             psi.EnvironmentVariables["LARP_PERF_OVERLAY"] = _cfg.PerfOverlayOnStart ? "1" : "0";
             if (_cfg.HidePipelineBanner) psi.EnvironmentVariables["LARP_HIDE_PIPELINE_BANNER"] = "1";
             if (!_cfg.AsyncCompute) psi.EnvironmentVariables["LARP_ASYNC_COMPUTE"] = "0";
@@ -2961,6 +2982,7 @@ namespace ShadderV10
                 bool anyOtherMod = Directory.Exists(modsDir) && Directory.GetFiles(modsDir, "*.dll").Length > 0;
                 if (!anyOtherMod) psi.EnvironmentVariables["LARP_NO_MODS"] = "1";
             }
+            if (_cfg.DisableOptionalModsForStartupTest) psi.EnvironmentVariables["LARP_NO_MODS"] = "1";
 
             if (_cfg.DsInput == "native") { psi.EnvironmentVariables["LARP_DUALSENSE"] = "native"; psi.EnvironmentVariables["LARP_DS_SDL"] = "0"; }
             else if (_cfg.DsInput == "sdl") { psi.EnvironmentVariables["LARP_DUALSENSE"] = "auto"; psi.EnvironmentVariables["LARP_DS_SDL"] = "1"; }
@@ -2981,15 +3003,23 @@ namespace ShadderV10
             {
                 var hw = HardwareInfo.Current;
                 File.WriteAllText(logPath,
-                    "# SHADDER v10.0 — " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | " + hw.GpuShortName + " (" + hw.VramLabel + ") | " + hw.CpuShortName + " | " + _cfg.Resolution + " " + _cfg.Upscaler + " " + _cfg.UpscalerMode + " FG=" + _cfg.FrameGenerator + " " + _cfg.FrameGeneration + "\r\n",
+                    "# SHADDER v10.0 — " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | " + hw.GpuShortName + " (" + hw.VramLabel + ") | " + hw.CpuShortName + " | " + _cfg.Resolution + " " + _cfg.Upscaler + " " + _cfg.UpscalerMode + " FG=" + _cfg.FrameGenerator + " " + _cfg.FrameGeneration + "\r\n" +
+                    "# Engine: " + _engineExe + "\r\n" +
+                    "# Game: " + _cfg.GameExe + "\r\n" +
+                    "# Arguments: " + args.ToString() + "\r\n" +
+                    "# Log level: " + (_cfg.VerboseRuntimeLogging ? "debug" : "info") + "\r\n" +
+                    "# Timed thread snapshots: " + (_cfg.VerboseRuntimeLogging ? "15,35,60,90,120 seconds" : "off") + "\r\n" +
+                    "# Optional mods: " + (_cfg.DisableOptionalModsForStartupTest ? "disabled (startup compatibility test)" : "enabled") + "\r\n" +
+                    "# Startup window watch: enabled; launcher will not minimize until a visible game window is found.\r\n",
                     new UTF8Encoding(false));
 
                 var recent = new Queue<string>();
                 var logLock = new object();
                 _sessionStartUtc = DateTime.UtcNow;
                 var proc = Process.Start(psi);
-                if (proc == null) return;
+                if (proc == null) throw new InvalidOperationException("Windows did not return a process handle for the SHADDER engine.");
                 _runningProc = proc;
+                File.AppendAllText(logPath, "# Engine PID: " + proc.Id.ToString(CultureInfo.InvariantCulture) + Environment.NewLine, new UTF8Encoding(false));
                 if (_cfg.AboveNormalPriority) { try { proc.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { } }
 
                 Action<string> append = (line) =>
@@ -3037,26 +3067,65 @@ namespace ShadderV10
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
 
-                SetRunningUi(true, proc.Id, firstLaunch);
+                SetRunningUi(true, proc.Id, firstLaunch && !_cfg.SkipStartupShaderPrecompile);
+                if (_cfg.DisableOptionalModsForStartupTest) Toast("Compatibility startup: optional DLL/ASI mods skipped; stack snapshots enabled in debug logging.");
                 Toast(firstLaunch
-                    ? "SHADDER v10 launched — First-run shader build (1–4 min), please wait!"
+                    ? (_cfg.SkipStartupShaderPrecompile
+                        ? "SHADDER launched — bulk startup precompile skipped; required pipelines compile on demand (first-use hitches possible)."
+                        : "SHADDER launched — first-run shader/pipeline warm-up is running; later launches reuse the cache.")
                     : "SHADDER v10 launched — F7 First-Person • F9 Compact/Full HUD • F10 Settings");
 
-                if (_cfg.AutoMinimize)
+                // Wait for a real, visible game window before minimizing the launcher. The old
+                // fixed four-second timer hid the only visible window even when the runtime was
+                // still initializing, making a stalled launch look like a background-only game.
+                var windowWatch = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                int windowWaitSeconds = 0;
+                windowWatch.Tick += (ms, me) =>
                 {
-                    var minTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
-                    minTimer.Tick += (ms, me) =>
+                    windowWaitSeconds++;
+                    if (_runningProc == null || _runningProc != proc || proc.HasExited)
                     {
-                        minTimer.Stop();
-                        if (_runningProc != null && !_runningProc.HasExited) WindowState = WindowState.Minimized;
-                    };
-                    minTimer.Start();
-                }
+                        windowWatch.Stop();
+                        return;
+                    }
+                    if (TryRevealGameWindow(proc))
+                    {
+                        windowWatch.Stop();
+                        try { File.AppendAllText(logPath, "# Game window detected after " + windowWaitSeconds.ToString(CultureInfo.InvariantCulture) + "s; HWND=" + proc.MainWindowHandle.ToString("X") + Environment.NewLine, new UTF8Encoding(false)); } catch { }
+                        if (_cfg.AutoMinimize) WindowState = WindowState.Minimized;
+                        return;
+                    }
+                    if (windowWaitSeconds >= 90)
+                    {
+                        windowWatch.Stop();
+                        try { File.AppendAllText(logPath, "# WARNING: engine process is alive but no visible game window was detected after 90s. Engine PID=" + proc.Id.ToString(CultureInfo.InvariantCulture) + Environment.NewLine, new UTF8Encoding(false)); } catch { }
+                        _barStatusTitle.Text = "No Game Window Detected";
+                        _barStatusSub.Text = "Engine PID " + proc.Id + " • open latest log";
+                        Toast("Engine is still running, but no game window appeared after 90 seconds. Launcher left open; open Tools > Latest Runtime Log.");
+                    }
+                };
+                windowWatch.Start();
             }
             catch (Exception ex)
             {
                 MessageBox.Show("Failed to launch SHADDER v10:\n" + ex.Message, "SHADDER v10", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        private bool TryRevealGameWindow(Process proc)
+        {
+            try
+            {
+                proc.Refresh();
+                IntPtr hwnd = proc.MainWindowHandle;
+                if (hwnd == IntPtr.Zero) return false;
+                ShowWindow(hwnd, SW_RESTORE);
+                if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
+                bool visible = IsWindowVisible(hwnd);
+                if (visible) SetForegroundWindow(hwnd);
+                return visible;
+            }
+            catch { return false; }
         }
 
         private void StopGame()

@@ -386,6 +386,12 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         if r != 0 {
             return r;
         }
+        // SAFETY: this is the faulting thread's exception context. The
+        // SIMD fallback checks for an available XState AVX area before
+        // touching YMM upper halves and leaves unknown instructions alone.
+        if unsafe { crate::simd_compat::emulate(&mut *(*info).ContextRecord) } {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {

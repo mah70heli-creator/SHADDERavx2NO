@@ -1,0 +1,65 @@
+name: Sandy Bridge baseline build
+
+concurrency:
+  group: sandy-bridge-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [sandy-bridge-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Build the runtime without requiring AVX2/F16C in the runtime itself.
+      # The title's unsupported instructions are handled by the software fallback.
+      - name: Build release engine (x86-64 baseline)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-cpu=x86-64"
+          cargo build --locked --release -p larp --bin shadder-v10-engine
+
+      - name: Test AVX2/F16C software fallback helpers
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-cpu=x86-64"
+          cargo test --locked -p larp-loader simd_compat::tests
+
+      - name: Build WPF launcher
+        shell: pwsh
+        run: |
+          & .\shadder-launcher\build-launcher.ps1
+          if (!(Test-Path .\shadder-launcher\Shadder.exe)) {
+            throw "Launcher build did not produce Shadder.exe"
+          }
+
+      - name: Stage engine
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/shadder-v10-engine.exe dist/
+          Copy-Item shadder-launcher/Shadder.exe dist/
+
+      - name: Upload launcher and engine bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadder-v10-sandy-bridge-launcher-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

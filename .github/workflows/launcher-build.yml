@@ -1,0 +1,39 @@
+name: SHADDER launcher build
+
+on:
+  push:
+    branches: [sandy-bridge-ci]
+    paths:
+      - "shadder-launcher/**"
+      - ".github/workflows/launcher-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shadder-launcher-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-launcher:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build WPF launcher
+        shell: pwsh
+        run: |
+          & .\shadder-launcher\build-launcher.ps1
+          if (!(Test-Path .\shadder-launcher\Shadder.exe)) {
+            throw "Launcher build did not produce Shadder.exe"
+          }
+
+      - name: Upload launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadder-v10-launcher
+          path: shadder-launcher/Shadder.exe
+          if-no-files-found: error
+          retention-days: 14
