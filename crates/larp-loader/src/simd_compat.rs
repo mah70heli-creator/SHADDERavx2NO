@@ -621,4 +621,49 @@ mod tests {
         assert_eq!(half_to_f32(0x7c00), 0x7f80_0000);
         assert_eq!(half_to_f32(0xfc00), 0xff80_0000);
     }
+
+    #[test]
+    fn integer_lanes_wrap_and_compare_as_signed_values() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        a[0] = 0xff;
+        b[0] = 1;
+        a[1] = 0x80;
+        b[1] = 0x7f;
+        let sum = do_binary(&a, &b, 16, BinaryOp::Add(1));
+        assert_eq!(&sum[..2], &[0, 0xff]);
+        let greater = do_binary(&a, &b, 16, BinaryOp::GreaterSigned(1));
+        assert_eq!(&greater[..2], &[0, 0]);
+        assert!(greater[16..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn byte_shuffle_is_confined_to_each_128_bit_lane() {
+        let mut source = [0u8; 32];
+        let mut control = [0u8; 32];
+        for i in 0..32 {
+            source[i] = i as u8;
+            control[i] = 15 - (i as u8 & 15);
+        }
+        let shuffled = shuffle_bytes(&source, &control, 32);
+        for i in 0..32 {
+            let base = (i / 16) * 16;
+            assert_eq!(shuffled[i], source[base + usize::from(control[i])]);
+        }
+    }
+
+    #[test]
+    fn permute_two_halves_obeys_zero_and_source_selectors() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        for i in 0..32 {
+            a[i] = i as u8;
+            b[i] = (i + 32) as u8;
+        }
+        let out = permute2x128(&a, &b, 0x21);
+        assert_eq!(&out[..16], &a[16..32]);
+        assert_eq!(&out[16..], &b[..16]);
+        let zeroed = permute2x128(&a, &b, 0x88);
+        assert!(zeroed.iter().all(|&x| x == 0));
+    }
 }
