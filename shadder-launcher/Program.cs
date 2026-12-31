@@ -2882,6 +2882,7 @@ namespace ShadderV10
             foreach (var k in stale) psi.EnvironmentVariables.Remove(k);
 
             psi.EnvironmentVariables["LARP_LOG"] = _cfg.VerboseRuntimeLogging ? "debug" : "info";
+            if (_cfg.VerboseRuntimeLogging) psi.EnvironmentVariables["LARP_STACKS"] = "15,35,60,90,120";
             psi.EnvironmentVariables["NO_COLOR"] = "1";
             psi.EnvironmentVariables["LARP_GAME_DIR"] = System.IO.Path.GetDirectoryName(_cfg.GameExe);
             psi.EnvironmentVariables["LARP_DATA_DIR"] = _cfg.DataDir;
@@ -3002,6 +3003,7 @@ namespace ShadderV10
                     "# Game: " + _cfg.GameExe + "\r\n" +
                     "# Arguments: " + args.ToString() + "\r\n" +
                     "# Log level: " + (_cfg.VerboseRuntimeLogging ? "debug" : "info") + "\r\n" +
+                    "# Timed thread snapshots: " + (_cfg.VerboseRuntimeLogging ? "15,35,60,90,120 seconds" : "off") + "\r\n" +
                     "# Startup window watch: enabled; launcher will not minimize until a visible game window is found.\r\n",
                     new UTF8Encoding(false));
 
