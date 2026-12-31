@@ -83,7 +83,7 @@ fn write_vec_reg(ctx: &mut CONTEXT, index: usize, value: &[u8; 32], width: usize
             return false;
         }
     }
-    let xmm = &mut ctx.Anonymous.FltSave.XmmRegisters[index];
+    let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters[index] };
     xmm.Low = u64::from_le_bytes(value[0..8].try_into().unwrap());
     xmm.High = u64::from_le_bytes(value[8..16].try_into().unwrap()) as i64;
     let high = if width == 32 { &value[16..32] } else { &[0u8; 16][..] };
