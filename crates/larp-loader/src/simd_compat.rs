@@ -397,6 +397,89 @@ fn broadcast_dword(src: &[u8; 32], width: usize) -> [u8; 32] {
     out
 }
 
+
+fn abs_lanes(src: &[u8; 32], width: usize, element_bytes: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(element_bytes) {
+        let abs = signed_lane(lane(src, at, element_bytes), element_bytes).unsigned_abs();
+        put_lane(&mut out, at, element_bytes, abs);
+    }
+    out
+}
+
+fn unpack_lanes(a: &[u8; 32], b: &[u8; 32], width: usize, element_bytes: usize, high: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let per_lane = 16 / element_bytes;
+    let first = if high { per_lane / 2 } else { 0 };
+    for base in (0..width).step_by(16) {
+        for i in 0..per_lane / 2 {
+            let src = base + (first + i) * element_bytes;
+            let dst = base + 2 * i * element_bytes;
+            out[dst..dst + element_bytes].copy_from_slice(&a[src..src + element_bytes]);
+            out[dst + element_bytes..dst + 2 * element_bytes].copy_from_slice(&b[src..src + element_bytes]);
+        }
+    }
+    out
+}
+
+fn pack_lanes(a: &[u8; 32], b: &[u8; 32], width: usize, source_bytes: usize, dest_bytes: usize, unsigned_output: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let elements = 16 / source_bytes;
+    let max = if unsigned_output { (1i64 << (dest_bytes * 8)) - 1 } else { (1i64 << (dest_bytes * 8 - 1)) - 1 };
+    let min = if unsigned_output { 0 } else { -(1i64 << (dest_bytes * 8 - 1)) };
+    for base in (0..width).step_by(16) {
+        for (source_index, src) in [a, b].iter().enumerate() {
+            for i in 0..elements {
+                let value = signed_lane(lane(src, base + i * source_bytes, source_bytes), source_bytes);
+                let dst = base + (source_index * elements + i) * dest_bytes;
+                put_lane(&mut out, dst, dest_bytes, value.clamp(min, max) as u64);
+            }
+        }
+    }
+    out
+}
+
+fn madd_words(a: &[u8; 32], b: &[u8; 32], width: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(4) {
+        let sum = signed_lane(lane(a, at, 2), 2).wrapping_mul(signed_lane(lane(b, at, 2), 2))
+            .wrapping_add(signed_lane(lane(a, at + 2, 2), 2).wrapping_mul(signed_lane(lane(b, at + 2, 2), 2)));
+        put_lane(&mut out, at, 4, sum as u64);
+    }
+    out
+}
+
+fn madd_unsigned_signed_bytes(a: &[u8; 32], b: &[u8; 32], width: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(2) {
+        let sum = i64::from(a[at]) * i64::from(b[at] as i8)
+            + i64::from(a[at + 1]) * i64::from(b[at + 1] as i8);
+        put_lane(&mut out, at, 2, sum.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as u64);
+    }
+    out
+}
+
+fn sad_bytes(a: &[u8; 32], b: &[u8; 32], width: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for at in (0..width).step_by(8) {
+        let sum = (0..8).map(|i| u64::from(a[at + i].abs_diff(b[at + i]))).sum();
+        put_lane(&mut out, at, 8, sum);
+    }
+    out
+}
+
+fn write_gpr32(ctx: &mut CONTEXT, number: usize, value: u32) -> bool {
+    let value = u64::from(value);
+    match number {
+        0 => ctx.Rax = value, 1 => ctx.Rcx = value, 2 => ctx.Rdx = value, 3 => ctx.Rbx = value,
+        4 => ctx.Rsp = value, 5 => ctx.Rbp = value, 6 => ctx.Rsi = value, 7 => ctx.Rdi = value,
+        8 => ctx.R8 = value, 9 => ctx.R9 = value, 10 => ctx.R10 = value, 11 => ctx.R11 = value,
+        12 => ctx.R12 = value, 13 => ctx.R13 = value, 14 => ctx.R14 = value, 15 => ctx.R15 = value,
+        _ => return false,
+    }
+    true
+}
+
 fn half_to_f32(bits: u16) -> u32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = (bits >> 10) & 0x1f;
@@ -528,6 +611,15 @@ fn emulate_f16c(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
 }
 
 fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
+    if ins.mnemonic() == Mnemonic::Vpmovmskb {
+        let src_reg = ins.op_register(1);
+        let width = if src_reg.is_ymm() { 32 } else if src_reg.is_xmm() { 16 } else { return false };
+        let Some(src) = read_vector_operand(ctx, ins, 1, width) else { return false };
+        let mut mask = 0u32;
+        for i in 0..width { mask |= u32::from(src[i] >> 7) << i; }
+        let dst = ins.op0_register();
+        return dst.is_gpr32() && write_gpr32(ctx, dst.number() as usize, mask);
+    }
     let dst = ins.op0_register();
     if !dst.is_xmm() && !dst.is_ymm() { return false; }
     let width = if dst.is_ymm() { 32 } else { 16 };
@@ -590,6 +682,45 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
                     }
                 };
                 let out = broadcast_dword(&src, width);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpabsb | Mnemonic::Vpabsw | Mnemonic::Vpabsd => {
+                let elem = match ins.mnemonic() { Mnemonic::Vpabsb => 1, Mnemonic::Vpabsw => 2, _ => 4 };
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let out = abs_lanes(&a, width, elem);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpmaddwd | Mnemonic::Vpmaddubsw | Mnemonic::Vpsadbw => {
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = match ins.mnemonic() {
+                    Mnemonic::Vpmaddwd => madd_words(&a, &b, width),
+                    Mnemonic::Vpmaddubsw => madd_unsigned_signed_bytes(&a, &b, width),
+                    _ => sad_bytes(&a, &b, width),
+                };
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpunpcklbw | Mnemonic::Vpunpcklwd | Mnemonic::Vpunpckldq | Mnemonic::Vpunpcklqdq
+            | Mnemonic::Vpunpckhbw | Mnemonic::Vpunpckhwd | Mnemonic::Vpunpckhdq | Mnemonic::Vpunpckhqdq => {
+                let (elem, high) = match ins.mnemonic() {
+                    Mnemonic::Vpunpcklbw => (1, false), Mnemonic::Vpunpcklwd => (2, false),
+                    Mnemonic::Vpunpckldq => (4, false), Mnemonic::Vpunpcklqdq => (8, false),
+                    Mnemonic::Vpunpckhbw => (1, true), Mnemonic::Vpunpckhwd => (2, true),
+                    Mnemonic::Vpunpckhdq => (4, true), _ => (8, true),
+                };
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = unpack_lanes(&a, &b, width, elem, high);
+                write_vec_reg(ctx, dst.number() as usize, &out, width)
+            }
+            Mnemonic::Vpacksswb | Mnemonic::Vpackssdw | Mnemonic::Vpackuswb | Mnemonic::Vpackusdw => {
+                let (src_bytes, dst_bytes, unsigned) = match ins.mnemonic() {
+                    Mnemonic::Vpacksswb => (2, 1, false), Mnemonic::Vpackssdw => (4, 2, false),
+                    Mnemonic::Vpackuswb => (2, 1, true), _ => (4, 2, true),
+                };
+                let Some(a) = read_vector_operand(ctx, ins, 1, width) else { return false };
+                let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                let out = pack_lanes(&a, &b, width, src_bytes, dst_bytes, unsigned);
                 write_vec_reg(ctx, dst.number() as usize, &out, width)
             }
             _ => false,
