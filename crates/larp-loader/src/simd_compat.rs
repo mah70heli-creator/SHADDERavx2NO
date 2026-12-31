@@ -234,6 +234,9 @@ fn signed_lane(value: u64, bytes: usize) -> i64 {
 enum BinaryOp {
     Add(usize), Sub(usize), And, Or, Xor, AndNot,
     Equal(usize), GreaterSigned(usize), MultiplyLow(usize),
+    MinUnsigned(usize), MinSigned(usize), MaxUnsigned(usize), MaxSigned(usize),
+    AddSatSigned(usize), AddSatUnsigned(usize), SubSatSigned(usize), SubSatUnsigned(usize),
+    AverageUnsigned(usize),
 }
 
 fn binary_kind(m: Mnemonic) -> Option<BinaryOp> {
@@ -250,6 +253,17 @@ fn binary_kind(m: Mnemonic) -> Option<BinaryOp> {
         Mnemonic::Vpcmpgtb => GreaterSigned(1), Mnemonic::Vpcmpgtw => GreaterSigned(2),
         Mnemonic::Vpcmpgtd => GreaterSigned(4), Mnemonic::Vpcmpgtq => GreaterSigned(8),
         Mnemonic::Vpmullw => MultiplyLow(2), Mnemonic::Vpmulld => MultiplyLow(4),
+        Mnemonic::Vpminub => MinUnsigned(1), Mnemonic::Vpminuw => MinUnsigned(2),
+        Mnemonic::Vpminud => MinUnsigned(4), Mnemonic::Vpminsb => MinSigned(1),
+        Mnemonic::Vpminsw => MinSigned(2), Mnemonic::Vpminsd => MinSigned(4),
+        Mnemonic::Vpmaxub => MaxUnsigned(1), Mnemonic::Vpmaxuw => MaxUnsigned(2),
+        Mnemonic::Vpmaxud => MaxUnsigned(4), Mnemonic::Vpmaxsb => MaxSigned(1),
+        Mnemonic::Vpmaxsw => MaxSigned(2), Mnemonic::Vpmaxsd => MaxSigned(4),
+        Mnemonic::Vpaddsb => AddSatSigned(1), Mnemonic::Vpaddsw => AddSatSigned(2),
+        Mnemonic::Vpaddusb => AddSatUnsigned(1), Mnemonic::Vpaddusw => AddSatUnsigned(2),
+        Mnemonic::Vpsubsb => SubSatSigned(1), Mnemonic::Vpsubsw => SubSatSigned(2),
+        Mnemonic::Vpsubusb => SubSatUnsigned(1), Mnemonic::Vpsubusw => SubSatUnsigned(2),
+        Mnemonic::Vpavgb => AverageUnsigned(1), Mnemonic::Vpavgw => AverageUnsigned(2),
         _ => return None,
     })
 }
@@ -258,7 +272,12 @@ fn do_binary(a: &[u8; 32], b: &[u8; 32], width: usize, op: BinaryOp) -> [u8; 32]
     let mut out = [0u8; 32];
     let lane_bytes = match op {
         BinaryOp::Add(n) | BinaryOp::Sub(n) | BinaryOp::Equal(n)
-        | BinaryOp::GreaterSigned(n) | BinaryOp::MultiplyLow(n) => n,
+        | BinaryOp::GreaterSigned(n) | BinaryOp::MultiplyLow(n)
+        | BinaryOp::MinUnsigned(n) | BinaryOp::MinSigned(n)
+        | BinaryOp::MaxUnsigned(n) | BinaryOp::MaxSigned(n)
+        | BinaryOp::AddSatSigned(n) | BinaryOp::AddSatUnsigned(n)
+        | BinaryOp::SubSatSigned(n) | BinaryOp::SubSatUnsigned(n)
+        | BinaryOp::AverageUnsigned(n) => n,
         BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::AndNot => 8,
     };
     for at in (0..width).step_by(lane_bytes) {
@@ -266,6 +285,10 @@ fn do_binary(a: &[u8; 32], b: &[u8; 32], width: usize, op: BinaryOp) -> [u8; 32]
         let y = lane(b, at, lane_bytes);
         let bits = lane_bytes * 8;
         let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let sx = signed_lane(x, lane_bytes);
+        let sy = signed_lane(y, lane_bytes);
+        let signed_min = -(1i64 << (bits - 1));
+        let signed_max = (1i64 << (bits - 1)) - 1;
         let value = match op {
             BinaryOp::Add(_) => x.wrapping_add(y) & mask,
             BinaryOp::Sub(_) => x.wrapping_sub(y) & mask,
@@ -274,10 +297,19 @@ fn do_binary(a: &[u8; 32], b: &[u8; 32], width: usize, op: BinaryOp) -> [u8; 32]
             BinaryOp::Xor => x ^ y,
             BinaryOp::AndNot => (!x) & y,
             BinaryOp::Equal(_) => if x == y { mask } else { 0 },
-            BinaryOp::GreaterSigned(_) => if signed_lane(x, lane_bytes) > signed_lane(y, lane_bytes) { mask } else { 0 },
-            BinaryOp::MultiplyLow(2) => (signed_lane(x, 2).wrapping_mul(signed_lane(y, 2)) as u64) & 0xffff,
-            BinaryOp::MultiplyLow(4) => (signed_lane(x, 4).wrapping_mul(signed_lane(y, 4)) as u64) & 0xffff_ffff,
+            BinaryOp::GreaterSigned(_) => if sx > sy { mask } else { 0 },
+            BinaryOp::MultiplyLow(2) => (sx.wrapping_mul(sy) as u64) & 0xffff,
+            BinaryOp::MultiplyLow(4) => (sx.wrapping_mul(sy) as u64) & 0xffff_ffff,
             BinaryOp::MultiplyLow(_) => 0,
+            BinaryOp::MinUnsigned(_) => x.min(y),
+            BinaryOp::MinSigned(_) => sx.min(sy) as u64 & mask,
+            BinaryOp::MaxUnsigned(_) => x.max(y),
+            BinaryOp::MaxSigned(_) => sx.max(sy) as u64 & mask,
+            BinaryOp::AddSatSigned(_) => sx.saturating_add(sy).clamp(signed_min, signed_max) as u64 & mask,
+            BinaryOp::AddSatUnsigned(_) => x.saturating_add(y).min(mask),
+            BinaryOp::SubSatSigned(_) => sx.saturating_sub(sy).clamp(signed_min, signed_max) as u64 & mask,
+            BinaryOp::SubSatUnsigned(_) => x.saturating_sub(y),
+            BinaryOp::AverageUnsigned(_) => (x + y + 1) >> 1,
         };
         put_lane(&mut out, at, lane_bytes, value);
     }
@@ -506,7 +538,7 @@ fn emulate_integer(ctx: &mut CONTEXT, ins: &iced_x86::Instruction) -> bool {
                 let amount = if matches!(ins.op2_kind(), OpKind::Immediate8 | OpKind::Immediate8_2nd) {
                     u32::from(ins.immediate8())
                 } else {
-                    let Some(b) = read_vector_operand(ctx, ins, 2, width) else { return false };
+                    let Some(b) = read_vector_operand(ctx, ins, 2, 16) else { return false };
                     lane(&b, 0, 4) as u32
                 };
                 let out = shift_dwords(&a, width, amount,
