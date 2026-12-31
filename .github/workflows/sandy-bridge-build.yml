@@ -32,6 +32,12 @@ jobs:
           $env:RUSTFLAGS = "-C target-cpu=x86-64"
           cargo build --locked --release -p larp --bin shadder-v10-engine
 
+      - name: Test AVX2/F16C software fallback helpers
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-cpu=x86-64"
+          cargo test --locked -p larp-loader simd_compat::tests
+
       - name: Stage engine
         shell: pwsh
         run: |
